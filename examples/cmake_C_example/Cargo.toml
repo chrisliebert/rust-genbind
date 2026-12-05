@@ -11,7 +11,7 @@ build = "build.rs"
 cmake = "0.1"
 genbind = { path = "../.." }
 
-[dependencies]
+[dev-dependencies]
 examplelib = { path = "../library" }
 libc = "0.2"
 

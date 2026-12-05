@@ -191,6 +191,11 @@ pub unsafe extern "C-unwind" fn unwindable_op(x: i32) -> i32 {
     x + 1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn halt_never() -> ! {
+    loop {}
+}
+
 #[cfg(any(test))]
 mod excluded_tests {
     #[unsafe(no_mangle)]
@@ -280,6 +285,7 @@ int verify_types(Config* cfg, OpaqueCtx* ctx, const char* const* argv) {
     let generated = fs::read_to_string(&header_path).unwrap();
     assert!(!generated.contains("hidden_in_any_test"));
     assert!(generated.contains("unsigned char fixed_buf[16];"));
+    assert!(generated.contains("extern void halt_never();"));
 }
 
 #[test]

@@ -5,6 +5,7 @@ project(c_example C)
 
 set(EXAMPLE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Directory containing example.h")
 set(EXAMPLE_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Directory containing compiled examplelib")
+set(RUST_NATIVE_LIBS "" CACHE STRING "Native system libraries required by Rust staticlib")
 
 add_executable(c_example example.c "${EXAMPLE_INCLUDE_DIR}/example.h")
 add_executable(c_test test.c "${EXAMPLE_INCLUDE_DIR}/example.h")
@@ -17,22 +18,24 @@ target_link_directories(c_test PRIVATE "${EXAMPLE_LIB_DIR}")
 
 set(EXAMPLE_LIBRARIES examplelib)
 
-if(MSVC)
-    # System libraries required when linking a Rust std staticlib on MSVC.
-    set(EXAMPLE_LIBRARIES
-        examplelib
+if(RUST_NATIVE_LIBS)
+    list(APPEND EXAMPLE_LIBRARIES ${RUST_NATIVE_LIBS})
+elseif(MSVC)
+    # Fallback list when invoking CMake directly without Cargo's build script.
+    list(APPEND EXAMPLE_LIBRARIES
         kernel32
         ntdll
         userenv
         ws2_32
         dbghelp
+        synchronization
         advapi32
         shell32
         bcrypt
     )
 elseif(UNIX AND NOT APPLE)
     find_package(Threads REQUIRED)
-    set(EXAMPLE_LIBRARIES examplelib ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS} m)
+    list(APPEND EXAMPLE_LIBRARIES ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS} m)
 endif()
 
 target_link_libraries(c_example PRIVATE ${EXAMPLE_LIBRARIES})
