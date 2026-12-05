@@ -2,18 +2,18 @@
 
 [package]
 name = "rust-genbind-cmake_example"
-version = "0.1.2"
+version = "0.2.0"
+edition = "2024"
 authors = ["Chris Liebert <cbert745@gmail.com>"]
 build = "build.rs"
 
 [build-dependencies]
 cmake = "0.1"
-genbind = { path = '../..' }
-examplelib = { path = '../library' }
+genbind = { path = "../.." }
 
 [dependencies]
-examplelib = { path = '../library' }
-libc = "0.2.18"
+examplelib = { path = "../library" }
+libc = "0.2"
 
 [lib]
 name = "cmake_example_tests"

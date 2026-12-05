@@ -1,35 +1,46 @@
-// Copyright(C) 2017 Chris Liebert
-extern crate genbind;
+// Copyright (C) 2017 Chris Liebert
 
-pub fn main() {
-    use std::env;
-    // Default arguments
-    let mut input_file = String::from("src/tests/test.rs");
-    let mut output_file = String::from("myheader.h");
+use std::env;
+use std::path::Path;
+use std::process;
 
+fn print_usage(program: &str) {
+    eprintln!("Usage: {program} <input_source>.rs <output_header>.h");
+    eprintln!("       {program} [--help | --version]");
+}
+
+fn main() {
     let args: Vec<String> = env::args().collect();
+    let program = args.first().map(String::as_str).unwrap_or("genbind");
 
-    // argument 0 is the executable name
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!(
+            "{} {} - {}",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_DESCRIPTION")
+        );
+        print_usage(program);
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "-V" || arg == "--version") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     if args.len() != 3 {
-        println!("Usage: {} <input_source>.rs <output_header>.h", args[0]);
+        print_usage(program);
+        process::exit(1);
     }
 
-    // Check for command-line arguments
-    let mut i = 0;
-    for argument in args {
-        if i == 1 {
-            input_file = argument;
-        } else if i == 2 {
-            output_file = argument;
-        }
-        i += 1;
+    let input_file = &args[1];
+    let output_file = &args[2];
+
+    println!("Reading source from {input_file}");
+    if let Err(err) = genbind::try_write_c_header(Path::new(input_file), Path::new(output_file)) {
+        eprintln!("Error: {err}");
+        process::exit(1);
     }
-    println!("Reading source from {}", &input_file);
-
-    genbind::write_c_header(
-        &std::path::Path::new(&input_file),
-        &std::path::Path::new(&output_file),
-    );
-
-    println!("Wrote {}", &output_file);
+    println!("Wrote {output_file}");
 }

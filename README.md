@@ -1,15 +1,134 @@
-rust-genbind
-----------
-Genbind is a tool designed to generate C header declarations for all Rust functions that are marked with #[no_mangle] in a project.
+# rust-genbind
 
-**How To**
+`genbind` parses a Rust crate starting from its root file (following `mod` declarations into submodules) and writes C header declarations for any `#[repr(C)]` types and `#[unsafe(no_mangle)]` / `#[no_mangle]` functions it finds.
 
-First set `crate-type` to include "dylib" or "staticlib" in your Cargo.toml to instruct cargo to generate a C library (ex: `crate-type = ["staticlib", "rlib"]`). Then run genbind on the root source file containing one or more non-mangled functions to generate the C header file. Now build your project to generate the C library which will appear in the target/* directory. Link your C project to the newly generated C library.
+It parses syntax with `syn` rather than running `rustc` or expanding macros, and it intentionally skips `#include` and `#ifndef` preprocessor lines. That keeps the output simple enough to pass straight to LuaJIT's `ffi.cdef` while still working in regular C and SWIG projects.
 
-**Extra**
+## How to use it
 
-Once you have the C header, it is also possible to generate other language bindings using SWIG: create a new file, `mywrapper.i` with the following (this assumes you have produced a C header called mywrapper.h):
+You'll need Rust 1.85 or newer (2024 edition).
+
+In your library's `Cargo.toml`, set `crate-type` to build a C-compatible library and add `genbind` as a build dependency:
+
+```toml
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[build-dependencies]
+genbind = { path = "path/to/rust-genbind" }
 ```
+
+Then call it from `build.rs`:
+
+```rust
+use std::path::Path;
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    genbind::write_c_header(Path::new("src/lib.rs"), Path::new("bindings.h"));
+}
+```
+
+If you want a `Result` instead of panicking on bad input, use `genbind::try_write_c_header` or `genbind::try_get_c_declarations`.
+
+You can also run it directly as a CLI tool:
+
+```sh
+cargo run -- path/to/lib.rs path/to/output.h
+```
+
+## What it outputs
+
+Given a file like this:
+
+```rust
+use core::ffi::c_char;
+
+#[repr(C)]
+pub struct IntVector3 {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn add_vectors(a: *const IntVector3, b: *const IntVector3) -> IntVector3 {
+    unsafe {
+        IntVector3 {
+            x: (*a).x + (*b).x,
+            y: (*a).y + (*b).y,
+            z: (*a).z + (*b).z,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn print_cstr(msg: *const c_char) { /* ... */ }
+```
+
+`genbind` writes:
+
+```c
+typedef struct IntVector3 { int x; int y; int z; } IntVector3;
+extern IntVector3 add_vectors(const IntVector3* a, const IntVector3* b);
+extern void print_cstr(const char* msg);
+```
+
+Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including integer discriminants), it handles:
+
+- `#[unsafe(no_mangle)]` and `#[no_mangle]` functions (`extern "C"`, `extern "C-unwind"`, `unsafe`, and variadic `...` args)
+- Nested inline `mod foo { ... }` blocks, external `mod foo;` files, and `#[path = "..."]` attributes (anything under `#[cfg(test)]` is ignored)
+- Opaque structs (unit structs or structs containing only `PhantomData` / `[T; 0]` become `typedef struct Foo Foo;`) and self-referential or cyclic pointers (`struct Foo*`)
+- Non-generic `type` aliases and integer `const` values used in `[T; N]` array sizes
+
+## Type mapping
+
+`c_*` types work from `core::ffi`, `std::ffi`, `std::os::raw`, `libc`, or bare names.
+
+| Rust | C |
+| --- | --- |
+| `()` / `!` | `void` |
+| `bool` | `bool` |
+| `c_void` | `void` |
+| `c_char`, `c_schar` | `char` |
+| `c_uchar`, `u8` | `unsigned char` |
+| `i8` | `signed char` |
+| `c_short`, `i16` | `short` |
+| `c_ushort`, `u16` | `unsigned short` |
+| `c_int`, `i32` | `int` |
+| `c_uint`, `u32` | `unsigned int` |
+| `c_long` / `c_ulong` | `long` / `unsigned long` |
+| `c_longlong`, `i64` | `long long` |
+| `c_ulonglong`, `u64` | `unsigned long long` |
+| `c_float`, `f32` | `float` |
+| `c_double`, `f64` | `double` |
+| `usize` / `isize` | `size_t` / `ptrdiff_t` |
+| `*const T` / `&T` | `const T*` (`T* const*` for pointers to pointers) |
+| `*mut T` / `&mut T` / `Box<T>` / `NonNull<T>` | `T*` |
+| `Option<Box<T>>` / `Option<NonNull<T>>` / `Option<&T>` | `T*` / `const T*` |
+| `[T; N]` | `T name[N]` |
+| `extern "C" fn(A) -> R` (or `Option<...>`) | `R (*name)(A)` |
+
+## Caveats
+
+A few things to keep in mind since `genbind` only walks syntax:
+
+- `#[cfg(...)]` attributes other than `#[cfg(test)]` aren't evaluated.
+- Generics, enums with fields, and non-opaque tuple structs don't have a direct C equivalent, so they're skipped with a warning on `stderr`. Unrecognized types fall back to `void*`.
+- `libc::int8_t` through `uint64_t` map to `char`/`short`/`int`/`long` for backwards compatibility with older tests (`long` is 32-bit on Windows), so stick to `i8`..`u64` or `c_*` types in new code.
+- Because the generated `.h` file omits `#include` lines, C code compiled in pre-C23 mode needs `<stdbool.h>` for `bool` and `<stddef.h>` for `size_t` / `ptrdiff_t`.
+
+## Examples and tests
+
+Run `cargo test` in the repo root to run the unit tests, doc tests, CLI tests, and a C compile check via `cc`.
+
+There are also two example crates under [examples/](examples/README.md): a small Rust library with a LuaJIT FFI script (`examples/library`) and a CMake C project that links against it (`examples/cmake_C_example`).
+
+## SWIG and LuaJIT
+
+With a `.h` file generated, you can feed it to SWIG to target Python or other languages. Create `mywrapper.i`:
+
+```swig
 #ifndef _MYWRAPPER_I_
 #define _MYWRAPPER_I_
 
@@ -20,6 +139,7 @@ Once you have the C header, it is also possible to generate other language bindi
  %{
   #include "mywrapper.i"
   #include <stdbool.h>
+  #include <stddef.h>
   #include <stdint.h>
   #include "mywrapper.h"
  %}
@@ -29,22 +149,12 @@ Once you have the C header, it is also possible to generate other language bindi
 #endif /* SWIG */
 
 #endif /* _MYWRAPPER_I_ */
-
 ```
-Now generate language bindings of your choice, see http://www.swig.org/tutorial.html:
-`swig -python mywrapper.i`
 
-Building as "dylib" makes it possible to invoke Rust methods from LuaJIT using the LuaJIT FFI Library, see http://luajit.org/ext_ffi.html
+Then run e.g. `swig -python mywrapper.i` (see https://www.swig.org/tutorial.html).
 
-Note: When working with repr(C) structs, it is important to allocate on the heap instead of the stack to avoid inconsistant garbage collection issues; the std::boxed::Box can be used to allocate and free using the heap from the context of a foreign language.
+Building as `"cdylib"` also lets you load the library from LuaJIT with `ffi.load` and `ffi.cdef` — see [examples/library/example_luajitffi.lua](examples/library/example_luajitffi.lua). If you return heap-allocated `#[repr(C)]` structs via `Box`, expose a matching free function on the Rust side instead of letting C/Lua `free()` Rust-allocated memory.
 
-**TODO**
+## License
 
-Provide a way to set cfg options such as #[cfg(target_os = "windows")], #[cfg(feature = "somefeature")] and/or translate to preprocessor directives.
-Boxed repr(C) struct can have i32, i64, etc. Can I also use i32, i64 as parameters and investigate whether arrays can be supported?
-Determine if pub keyword is required along with no_mangle.
-
-
-**License:**
-
-This program and it's source are available under the "MIT License" please see LICENSE
+MIT — see [LICENSE](LICENSE).

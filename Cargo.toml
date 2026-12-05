@@ -2,12 +2,18 @@
 
 [package]
 name = "genbind"
-version = "0.1.0"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
 authors = ["chrisliebert <cbert745@gmail.com>"]
 description = "Automatically generates C FFI header declarations for unmangled Rust functions."
-keywords = ["FFI", "libc", "Rust"]
+keywords = ["FFI", "libc", "Rust", "C", "bindings"]
+license = "MIT"
 readme = "README.md"
 
 [dependencies]
-libc = "0.2.29"
-syntex_syntax = "0.59.1"
+syn = { version = "3.0", default-features = false, features = ["full", "parsing"] }
+
+[dev-dependencies]
+cc = "1.1"
+libc = "0.2"

@@ -1,10 +1,8 @@
 // Copyright (C) 2017 Chris Liebert
 
-extern crate genbind;
+use std::path::Path;
 
 fn main() {
-    genbind::write_c_header(
-        &std::path::Path::new("lib.rs"),
-        &std::path::Path::new("example.h"),
-    );
+    println!("cargo:rerun-if-changed=lib.rs");
+    genbind::write_c_header(Path::new("lib.rs"), Path::new("example.h"));
 }
