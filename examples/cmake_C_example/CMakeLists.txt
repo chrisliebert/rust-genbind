@@ -1,37 +1,53 @@
 # Copyright (C) 2017 Chris Liebert
 
-CMAKE_MINIMUM_REQUIRED(VERSION 2.8)
-PROJECT(c_example)
-SET(example_LIB_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
+cmake_minimum_required(VERSION 3.16)
+project(c_example C)
 
-LINK_DIRECTORIES(${example_LIB_PATH})
+set(EXAMPLE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Directory containing example.h")
+set(EXAMPLE_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Directory containing compiled examplelib")
+set(RUST_NATIVE_LIBS "" CACHE STRING "Native system libraries required by Rust staticlib")
 
-ADD_EXECUTABLE(c_example example.c example.h)
-ADD_EXECUTABLE(c_test test.c example.h)
+add_executable(c_example example.c "${EXAMPLE_INCLUDE_DIR}/example.h")
+add_executable(c_test test.c "${EXAMPLE_INCLUDE_DIR}/example.h")
 
-SET(EXAMPLE_LIBRARY examplelib)
-SET(EXAMPLE_LIBRARIES ${EXAMPLE_LIBRARY})
+# Keep assert() enabled for c_test in every configuration, including Release
+# (CMake Release defines NDEBUG, which would otherwise strip every assertion
+# when running `cargo test --release`).
+if(MSVC)
+    target_compile_options(c_test PRIVATE /UNDEBUG)
+else()
+    target_compile_options(c_test PRIVATE -UNDEBUG)
+endif()
 
-IF(MSVC)
-	# Append some additional libraries required by MSVC compiler
-	SET(EXAMPLE_LIBRARIES examplelib advapi32 ws2_32 userenv shell32 msvcrt)
-	# LINK_DIRECTORIES(..) alone is not sufficieexnt for MSVC
-	SET(MSVCLIBPATH "${CMAKE_EXE_LINKER_FLAGS} /LIBPATH:${example_LIB_PATH}")
-	SET(CMAKE_EXE_LINKER_FLAGS "${MSVCLIBPATH}")
-ENDIF(MSVC)
+target_include_directories(c_example PRIVATE "${EXAMPLE_INCLUDE_DIR}")
+target_include_directories(c_test PRIVATE "${EXAMPLE_INCLUDE_DIR}")
 
-IF(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
-    # Link Pthread and dl required on linux
-    FIND_PACKAGE(Threads REQUIRED)
-    SET(EXAMPLE_LIBRARIES examplelib ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
-ENDIF(${CMAKE_SYSTEM_NAME} STREQUAL "Linux") 
+target_link_directories(c_example PRIVATE "${EXAMPLE_LIB_DIR}")
+target_link_directories(c_test PRIVATE "${EXAMPLE_LIB_DIR}")
 
-TARGET_LINK_LIBRARIES(c_example ${EXAMPLE_LIBRARIES})
-TARGET_LINK_LIBRARIES(c_test ${EXAMPLE_LIBRARIES})
+set(EXAMPLE_LIBRARIES examplelib)
 
-# Use C instead of CXX
-SET_TARGET_PROPERTIES(c_example PROPERTIES LINKER_LANGUAGE C)
-SET_TARGET_PROPERTIES(c_test PROPERTIES LINKER_LANGUAGE C)
+if(RUST_NATIVE_LIBS)
+    list(APPEND EXAMPLE_LIBRARIES ${RUST_NATIVE_LIBS})
+elseif(MSVC)
+    # Fallback list when invoking CMake directly without Cargo's build script.
+    list(APPEND EXAMPLE_LIBRARIES
+        kernel32
+        ntdll
+        userenv
+        ws2_32
+        dbghelp
+        synchronization
+        advapi32
+        shell32
+        bcrypt
+    )
+elseif(UNIX AND NOT APPLE)
+    find_package(Threads REQUIRED)
+    list(APPEND EXAMPLE_LIBRARIES ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS} m)
+endif()
 
-INSTALL(TARGETS c_example DESTINATION ${CMAKE_CURRENT_SOURCE_DIR})
-INSTALL(TARGETS c_test DESTINATION ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(c_example PRIVATE ${EXAMPLE_LIBRARIES})
+target_link_libraries(c_test PRIVATE ${EXAMPLE_LIBRARIES})
+
+install(TARGETS c_example c_test RUNTIME DESTINATION bin)

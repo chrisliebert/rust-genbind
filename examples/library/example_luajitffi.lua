@@ -5,7 +5,7 @@ function build_wrapper()
   -- Build the shared library and generate the header
   local make_cmd = "cargo build"
   print(make_cmd)
-  if not os.execute(make_cmd) == 0 then
+  if os.execute(make_cmd) ~= 0 then
     error("Unable to execute " .. make_cmd)
   end
 end
@@ -26,7 +26,18 @@ function load_wrapper()
 
   local wrapper
   local success
-  local shared_library = "target/debug/examplelib";
+  -- ffi.load only adds the platform prefix/extension for bare names, so
+  -- build the full file name for the cargo output path.
+  local target_dir = os.getenv("CARGO_TARGET_DIR") or "target"
+  local library_file
+  if ffi.os == "Windows" then
+    library_file = "examplelib.dll"
+  elseif ffi.os == "OSX" then
+    library_file = "libexamplelib.dylib"
+  else
+    library_file = "libexamplelib.so"
+  end
+  local shared_library = target_dir .. "/debug/" .. library_file
   success, wrapper = pcall(ffi.load, shared_library)
   if not success then
     -- If the shared library does not exist, try building it first
@@ -60,6 +71,11 @@ local doubled_intvec3 = examplelib.add_int_vector3s(intvec3, intvec3)
 examplelib.print_int(doubled_intvec3.x)
 examplelib.print_int(doubled_intvec3.y)
 examplelib.print_int(doubled_intvec3.z)
+
+local counter = examplelib.counter_new(10)
+examplelib.counter_add(counter, 5)
+examplelib.print_int(examplelib.counter_get(counter))
+examplelib.counter_free(counter)
 
 collectgarbage()
 os.exit()

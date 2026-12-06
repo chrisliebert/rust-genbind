@@ -2,17 +2,18 @@
 
 [package]
 name = "examplelib"
-version = "0.1.2"
+version = "0.2.0"
+edition = "2024"
 authors = ["Chris Liebert <cbert745@gmail.com>"]
 build = "build.rs"
 
 [dependencies]
-libc = "0.2.29"
+libc = "0.2.191"
 
 [build-dependencies]
-genbind = { path = '../..' }
+genbind = { path = "../.." }
 
 [lib]
 name = "examplelib"
 path = "lib.rs"
-crate-type = ["dylib", "staticlib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]

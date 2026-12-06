@@ -1,35 +1,79 @@
-// Copyright(C) 2017 Chris Liebert
-extern crate genbind;
+// Copyright (C) 2017 Chris Liebert
 
-pub fn main() {
-    use std::env;
-    // Default arguments
-    let mut input_file = String::from("src/tests/test.rs");
-    let mut output_file = String::from("myheader.h");
+use std::env;
+use std::path::Path;
+use std::process;
 
+fn print_usage(program: &str) {
+    eprintln!("Usage: {program} [--raw] <input_source>.rs <output_header>.h");
+    eprintln!("       {program} [--help | --version]");
+    eprintln!();
+    eprintln!("Options:");
+    eprintln!("  --raw          Emit only the declarations: no include guard, no #include");
+    eprintln!("                 lines, no extern \"C\" wrapper (for LuaJIT ffi.cdef / cffi)");
+    eprintln!("  -h, --help     Print this help");
+    eprintln!("  -V, --version  Print the version");
+}
+
+fn main() {
     let args: Vec<String> = env::args().collect();
+    let program = args.first().map(String::as_str).unwrap_or("genbind");
 
-    // argument 0 is the executable name
-    if args.len() != 3 {
-        println!("Usage: {} <input_source>.rs <output_header>.h", args[0]);
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "-h" || arg == "--help")
+    {
+        println!(
+            "{} {} - {}",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_DESCRIPTION")
+        );
+        print_usage(program);
+        return;
     }
 
-    // Check for command-line arguments
-    let mut i = 0;
-    for argument in args {
-        if i == 1 {
-            input_file = argument;
-        } else if i == 2 {
-            output_file = argument;
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "-V" || arg == "--version")
+    {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let mut raw = false;
+    let mut positional = Vec::new();
+    for arg in args.iter().skip(1) {
+        if arg == "--raw" {
+            raw = true;
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            eprintln!("Error: unknown option {arg}");
+            print_usage(program);
+            process::exit(1);
+        } else {
+            positional.push(arg);
         }
-        i += 1;
     }
-    println!("Reading source from {}", &input_file);
 
-    genbind::write_c_header(
-        &std::path::Path::new(&input_file),
-        &std::path::Path::new(&output_file),
-    );
+    if positional.len() != 2 {
+        print_usage(program);
+        process::exit(1);
+    }
 
-    println!("Wrote {}", &output_file);
+    let input_file = positional[0];
+    let output_file = positional[1];
+
+    println!("Reading source from {input_file}");
+    let options = genbind::HeaderOptions::new().raw(raw);
+    if let Err(err) = genbind::try_write_c_header_with_options(
+        Path::new(input_file),
+        Path::new(output_file),
+        &options,
+    ) {
+        eprintln!("Error: {err}");
+        process::exit(1);
+    }
+    println!("Wrote {output_file}");
 }

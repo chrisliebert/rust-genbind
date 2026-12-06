@@ -1,123 +1,122 @@
 // Copyright (C) 2017 Chris Liebert
 
-extern crate cmake;
-extern crate genbind;
-
+use std::env;
 use std::fs;
-use std::path::Path;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-#[cfg(debug_assertions)]
-fn is_debug() -> bool {
-    true
-}
+fn build_example_staticlib(out_dir: &Path) -> PathBuf {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let target_dir = out_dir.join("examplelib-target");
 
-#[cfg(not(debug_assertions))]
-fn is_debug() -> bool {
-    false
-}
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "rustc",
+        "--manifest-path",
+        "../library/Cargo.toml",
+        "--lib",
+        "--crate-type",
+        "staticlib",
+        "--target-dir",
+    ])
+    .arg(&target_dir);
 
-/// Return the created time of file if OS supports,
-/// otherwise returns now()
-fn get_file_time(path: &Path) -> SystemTime {
-    match path.metadata() {
-        Ok(metadata) => {
-            match metadata.created() {
-                Ok(time) => time,
-                Err(_) => SystemTime::now(),
-            }
-        },
-        Err(_) => {
-            SystemTime::now()
-        }
-     } 
-}
-
-fn find_dependent_shared_library(filename_prefix: &str, filename_suffix: &str) -> String {
-    let build_type: String = match is_debug() {
-        true => String::from("debug"),
-        false => String::from("release"),
-    };
-
-    let mut possible_matches: Vec<(String, SystemTime)> = Vec::new();
-    let paths = fs::read_dir(&format!("target/{}/deps", &build_type))
-        .expect("Unable to open target buld directory");
-    for path in paths {
-        let result: std::result::Result<std::fs::DirEntry, std::io::Error> = path;
-        match result {
-            Ok(r) => {
-                let possible: String = format!("{}", r.path().display());
-                let possible_copy: String = possible.clone();
-                let possible_path: &Path = Path::new(&possible_copy);
-                match possible_path.file_name() {
-                    Some(filename_osstr) => {
-                        match filename_osstr.to_str() {
-                            Some(filename_str) => {
-                                if filename_str.starts_with(filename_prefix) &&
-                                    filename_str.ends_with(filename_suffix)
-                                {
-                                    possible_matches.push((
-                                        possible,
-                                        get_file_time(&possible_path)
-                                    ));
-                                }
-                            }
-                            None => (),
-                        }
-                    }
-                    None => (),
-                };
-            }
-            Err(_) => (),
-        };
+    if profile == "release" {
+        cmd.arg("--release");
     }
 
-    let mut best: Option<(String, SystemTime)> = None;
-    for possible in possible_matches {
-        match best.clone() {
-            Some(tuple) => {
-                let tuple: (String, SystemTime) = tuple;
-                let best_time: SystemTime = tuple.1.clone();
-                if best_time < possible.1 {
-                    best = Some(possible);
+    if let Ok(target) = env::var("TARGET") {
+        cmd.args(["--target", &target]);
+        let status = cmd
+            .status()
+            .expect("Failed to invoke cargo to build examplelib staticlib");
+        assert!(status.success(), "Building examplelib staticlib failed");
+        return target_dir.join(target).join(profile);
+    }
+
+    let status = cmd
+        .status()
+        .expect("Failed to invoke cargo to build examplelib staticlib");
+    assert!(status.success(), "Building examplelib staticlib failed");
+    target_dir.join(profile)
+}
+
+fn query_native_static_libs(out_dir: &Path) -> Vec<String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let probe_rs = out_dir.join("native_libs_probe.rs");
+    let probe_lib = out_dir.join("native_libs_probe.a");
+    fs::write(&probe_rs, "").expect("Failed to write native-static-libs probe file");
+
+    let mut cmd = Command::new(rustc);
+    cmd.args(["--crate-type", "staticlib", "--print=native-static-libs"])
+        .arg(&probe_rs)
+        .arg("-o")
+        .arg(&probe_lib);
+
+    if let Ok(target) = env::var("TARGET") {
+        cmd.args(["--target", &target]);
+    }
+
+    let output = cmd
+        .output()
+        .expect("Failed to invoke rustc for native-static-libs");
+    let _ = fs::remove_file(&probe_rs);
+    let _ = fs::remove_file(&probe_lib);
+
+    assert!(
+        output.status.success(),
+        "rustc --print=native-static-libs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut libs = Vec::new();
+    for line in stderr.lines() {
+        if let Some((_, rest)) = line.split_once("native-static-libs:") {
+            let mut tokens = rest.split_whitespace();
+            while let Some(tok) = tokens.next() {
+                if tok.starts_with('/') {
+                    // Skip MSVC linker directives such as `/defaultlib:msvcrt`.
+                    continue;
+                }
+                if tok == "-framework" {
+                    if let Some(fw) = tokens.next() {
+                        libs.push(format!("-framework {fw}"));
+                    }
+                    continue;
+                }
+                let cleaned = tok.strip_prefix("-l").unwrap_or(tok);
+                if !cleaned.is_empty() {
+                    libs.push(cleaned.to_string());
                 }
             }
-            None => {
-                best = Some(possible);
-            }
         }
     }
-
-    match best {
-        Some(b) => b.0,
-        None => panic!("Unable to find dependent shared library"),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn copy_shared_library() -> std::io::Result<()> {
-    let path_str: String = find_dependent_shared_library("examplelib", ".lib");
-    try!(fs::copy(Path::new(&path_str), Path::new("examplelib.lib")));
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn copy_shared_library() -> std::io::Result<()> {
-    let path_str: String = find_dependent_shared_library("libexamplelib", ".a");
-    try!(fs::copy(Path::new(&path_str), Path::new("libexamplelib.a")));
-    Ok(())
+    libs
 }
 
 fn main() {
-    copy_shared_library().expect("Unable to copy shared library");
+    println!("cargo:rerun-if-changed=../library/lib.rs");
+    println!("cargo:rerun-if-changed=../library/Cargo.toml");
+    println!("cargo:rerun-if-changed=CMakeLists.txt");
+    println!("cargo:rerun-if-changed=example.c");
+    println!("cargo:rerun-if-changed=test.c");
 
-    genbind::write_c_header(
-        &std::path::Path::new("../library/lib.rs"),
-        &std::path::Path::new("example.h"),
-    );
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let lib_dir = build_example_staticlib(&out_dir);
+    let native_libs = query_native_static_libs(&out_dir);
 
-    // cmake build
-    let dst = cmake::Config::new(".").build();
-    println!("cargo:rustc-link-search=.");
+    let header_path = out_dir.join("example.h");
+    genbind::write_c_header(Path::new("../library/lib.rs"), &header_path);
+
+    let mut cfg = cmake::Config::new(".");
+    cfg.define("EXAMPLE_INCLUDE_DIR", &out_dir)
+        .define("EXAMPLE_LIB_DIR", &lib_dir);
+    if !native_libs.is_empty() {
+        cfg.define("RUST_NATIVE_LIBS", native_libs.join(";"));
+    }
+    let dst = cfg.build();
+
     println!("cargo:rustc-link-search=native={}", dst.display());
 }
