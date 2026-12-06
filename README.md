@@ -51,8 +51,10 @@ pub struct IntVector3 {
     pub z: i32,
 }
 
+/// # Safety
+/// `a` and `b` must be non-null, aligned pointers to `IntVector3`.
 #[unsafe(no_mangle)]
-pub extern "C" fn add_vectors(a: *const IntVector3, b: *const IntVector3) -> IntVector3 {
+pub unsafe extern "C" fn add_vectors(a: *const IntVector3, b: *const IntVector3) -> IntVector3 {
     unsafe {
         IntVector3 {
             x: (*a).x + (*b).x,

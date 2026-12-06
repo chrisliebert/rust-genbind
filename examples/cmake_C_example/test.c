@@ -1,5 +1,6 @@
 // Copyright (C) 2017 Chris Liebert
 
+#undef NDEBUG
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>

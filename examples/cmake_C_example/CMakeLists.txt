@@ -10,6 +10,15 @@ set(RUST_NATIVE_LIBS "" CACHE STRING "Native system libraries required by Rust s
 add_executable(c_example example.c "${EXAMPLE_INCLUDE_DIR}/example.h")
 add_executable(c_test test.c "${EXAMPLE_INCLUDE_DIR}/example.h")
 
+# Keep assert() enabled for c_test in every configuration, including Release
+# (CMake Release defines NDEBUG, which would otherwise strip every assertion
+# when running `cargo test --release`).
+if(MSVC)
+    target_compile_options(c_test PRIVATE /UNDEBUG)
+else()
+    target_compile_options(c_test PRIVATE -UNDEBUG)
+endif()
+
 target_include_directories(c_example PRIVATE "${EXAMPLE_INCLUDE_DIR}")
 target_include_directories(c_test PRIVATE "${EXAMPLE_INCLUDE_DIR}")
 

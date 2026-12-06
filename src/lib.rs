@@ -147,8 +147,57 @@ impl ReprCKind {
 struct TypeContext<'a> {
     known_types: &'a HashMap<String, ReprCKind>,
     defined_types: &'a HashSet<String>,
-    type_aliases: &'a HashMap<String, &'a Type>,
-    const_exprs: &'a HashMap<String, &'a Expr>,
+    type_aliases: &'a HashMap<String, HashMap<String, &'a Type>>,
+    const_exprs: &'a HashMap<String, HashMap<String, &'a Expr>>,
+    module: &'a str,
+    /// Name of the `#[repr(C)]` type currently being formatted, if any.
+    current_name: Option<&'a str>,
+}
+
+impl<'a> TypeContext<'a> {
+    fn lookup_alias(&self, name: &str) -> Option<&'a Type> {
+        self.type_aliases.get(self.module)?.get(name).copied()
+    }
+
+    fn lookup_const(&self, name: &str) -> Option<&'a Expr> {
+        self.const_exprs.get(self.module)?.get(name).copied()
+    }
+}
+
+#[derive(Default, Clone)]
+struct ReprInfo {
+    packed: Option<u32>,
+    align: Option<u32>,
+    int_ty: Option<String>,
+}
+
+impl ReprInfo {
+    /// Compiler attributes that preserve packing/alignment, or `None` if the
+    /// layout cannot be represented in portable generated C.
+    fn attribute(&self) -> Option<String> {
+        if self.int_ty.is_some() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        match self.packed {
+            Some(1) => parts.push("packed".to_string()),
+            Some(_) => return None,
+            None => {}
+        }
+        if let Some(n) = self.align {
+            parts.push(format!("aligned({n})"));
+        }
+        if parts.is_empty() {
+            Some(String::new())
+        } else {
+            Some(format!("__attribute__(({}))", parts.join(", ")))
+        }
+    }
+}
+
+struct CollectedItem {
+    module: String,
+    item: Item,
 }
 
 fn parse_attr_nested_metas(attr: &Attribute) -> Option<Punctuated<Meta, Token![,]>> {
@@ -158,6 +207,72 @@ fn parse_attr_nested_metas(attr: &Attribute) -> Option<Punctuated<Meta, Token![,
     } else {
         None
     }
+}
+
+fn parse_repr_int_list(list: &syn::MetaList) -> Option<u32> {
+    list.parse_args::<syn::LitInt>().ok()?.base10_parse().ok()
+}
+
+fn is_integer_repr_name(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "c_char"
+            | "c_schar"
+            | "c_uchar"
+            | "c_short"
+            | "c_ushort"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_longlong"
+            | "c_ulonglong"
+    )
+}
+
+fn parse_repr_c_info(attrs: &[Attribute]) -> Option<ReprInfo> {
+    let mut found_c = false;
+    let mut info = ReprInfo::default();
+    for attr in attrs {
+        if !attr.path().is_ident("repr") {
+            continue;
+        }
+        let Some(nested) = parse_attr_nested_metas(attr) else {
+            continue;
+        };
+        for meta in nested {
+            match meta {
+                Meta::Path(p) if p.is_ident("C") => found_c = true,
+                Meta::Path(p) if p.is_ident("packed") => info.packed = Some(1),
+                Meta::List(list) if list.path.is_ident("align") => {
+                    info.align = parse_repr_int_list(&list);
+                }
+                Meta::List(list) if list.path.is_ident("packed") => {
+                    info.packed = Some(parse_repr_int_list(&list).unwrap_or(1));
+                }
+                Meta::Path(p) => {
+                    let name = path_to_string(&p);
+                    let ident = name.rsplit("::").next().unwrap_or(&name);
+                    if is_integer_repr_name(ident) {
+                        info.int_ty = Some(ident.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found_c.then_some(info)
 }
 
 fn has_no_mangle_attr(attrs: &[Attribute]) -> bool {
@@ -181,19 +296,7 @@ fn has_no_mangle_attr(attrs: &[Attribute]) -> bool {
 }
 
 fn has_repr_c_attr(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if attr.path().is_ident("repr") {
-            if let Some(nested) = parse_attr_nested_metas(attr) {
-                if nested
-                    .iter()
-                    .any(|meta| matches!(meta, Meta::Path(p) if p.is_ident("C")))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    parse_repr_c_info(attrs).is_some()
 }
 
 fn meta_is_cfg_test(meta: &Meta) -> bool {
@@ -274,11 +377,21 @@ fn item_attrs(item: &Item) -> &[Attribute] {
     }
 }
 
+fn child_module_path(parent: &str, ident: &Ident) -> String {
+    let name = clean_ident(ident);
+    if parent.is_empty() {
+        name
+    } else {
+        format!("{parent}::{name}")
+    }
+}
+
 fn collect_items_from_file(
     file_path: &Path,
     is_entry: bool,
+    module: &str,
     visited: &mut HashSet<PathBuf>,
-    out_items: &mut Vec<Item>,
+    out_items: &mut Vec<CollectedItem>,
 ) -> Result<(), Error> {
     let canonical = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     if !visited.insert(canonical) {
@@ -307,6 +420,7 @@ fn collect_items_from_file(
         parsed.items,
         parent_dir,
         &mod_search_dir,
+        module,
         visited,
         out_items,
     )
@@ -340,8 +454,9 @@ fn collect_items(
     items: Vec<Item>,
     current_file_dir: &Path,
     mod_search_dir: &Path,
+    module: &str,
     visited: &mut HashSet<PathBuf>,
-    out_items: &mut Vec<Item>,
+    out_items: &mut Vec<CollectedItem>,
 ) -> Result<(), Error> {
     for item in items {
         if is_cfg_test(item_attrs(&item)) {
@@ -350,23 +465,27 @@ fn collect_items(
 
         match item {
             Item::Mod(item_mod) => {
+                let child_module = child_module_path(module, &item_mod.ident);
                 if let Some((_, inline_items)) = item_mod.content {
                     let child_dir = if let Some(rel) = extract_path_attr(&item_mod.attrs) {
                         current_file_dir.join(rel)
                     } else {
                         mod_search_dir.join(clean_ident(&item_mod.ident))
                     };
+                    // Path attributes inside an inline module are resolved
+                    // relative to that module's directory, not the parent file.
                     collect_items(
                         inline_items,
-                        current_file_dir,
                         &child_dir,
+                        &child_dir,
+                        &child_module,
                         visited,
                         out_items,
                     )?;
                 } else if let Some(mod_file) =
                     resolve_external_mod_file(&item_mod, current_file_dir, mod_search_dir)
                 {
-                    collect_items_from_file(&mod_file, false, visited, out_items)?;
+                    collect_items_from_file(&mod_file, false, &child_module, visited, out_items)?;
                 } else if !has_any_cfg_attr(&item_mod.attrs) {
                     return Err(Error::MissingModule {
                         module: clean_ident(&item_mod.ident),
@@ -380,7 +499,10 @@ fn collect_items(
             | Item::Union(_)
             | Item::Type(_)
             | Item::Const(_) => {
-                out_items.push(item);
+                out_items.push(CollectedItem {
+                    module: module.to_string(),
+                    item,
+                });
             }
             _ => {}
         }
@@ -445,25 +567,79 @@ fn is_phantom_data_path(path: &syn::Path) -> bool {
     )
 }
 
-fn is_zst_field_type<'a>(
-    ty: &'a Type,
-    type_aliases: &'a HashMap<String, &'a Type>,
-    const_exprs: &'a HashMap<String, &'a Expr>,
-    depth: usize,
-) -> bool {
+fn primitive_align(path: &syn::Path) -> Option<usize> {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let (last, prefix) = segs.split_last()?;
+    if !is_primitive_or_ffi_prefix(prefix) {
+        return None;
+    }
+    let ptr_align = std::mem::align_of::<*const ()>();
+    let long_align = if cfg!(all(windows, target_pointer_width = "64")) {
+        4
+    } else {
+        std::mem::align_of::<std::os::raw::c_long>()
+    };
+    Some(match last.as_str() {
+        "bool" | "c_char" | "char" | "c_schar" | "c_uchar" | "i8" | "u8" | "int8_t" | "uint8_t" => {
+            1
+        }
+        "c_short" | "short" | "c_ushort" | "i16" | "u16" | "int16_t" | "uint16_t" => 2,
+        "c_int" | "int" | "c_uint" | "i32" | "u32" | "f32" | "c_float" | "float" | "int32_t"
+        | "uint32_t" => 4,
+        "c_longlong" | "c_ulonglong" | "i64" | "u64" | "f64" | "c_double" | "double"
+        | "int64_t" | "uint64_t" => 8,
+        "c_long" | "long" | "c_ulong" => long_align,
+        "usize" | "isize" | "size_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t" | "c_void"
+        | "void" => ptr_align,
+        _ => return None,
+    })
+}
+
+fn type_align(ty: &Type, ctx: &TypeContext<'_>, depth: usize) -> Option<usize> {
+    if depth >= MAX_TYPE_ALIAS_DEPTH {
+        return None;
+    }
+    match unwrap_type_wrappers(ty) {
+        Type::Tuple(t) if t.elems.is_empty() => Some(1),
+        Type::Array(arr) => type_align(&arr.elem, ctx, depth + 1),
+        Type::Ptr(_) | Type::Reference(_) | Type::FnPtr(_) => {
+            Some(std::mem::align_of::<*const ()>())
+        }
+        Type::Path(tp) if tp.qself.is_none() => {
+            if is_phantom_data_path(&tp.path) {
+                return Some(1);
+            }
+            if is_pointer_wrapper_path(&tp.path) {
+                return Some(std::mem::align_of::<*const ()>());
+            }
+            if let Some(ident) = tp.path.get_ident() {
+                if let Some(aliased) = ctx.lookup_alias(&clean_ident(ident)) {
+                    return type_align(aliased, ctx, depth + 1);
+                }
+            }
+            primitive_align(&tp.path)
+        }
+        _ => None,
+    }
+}
+
+fn is_zst_field_type(ty: &Type, ctx: &TypeContext<'_>, depth: usize) -> bool {
     if depth >= MAX_TYPE_ALIAS_DEPTH {
         return false;
     }
     match unwrap_type_wrappers(ty) {
         Type::Tuple(t) => t.elems.is_empty(),
-        Type::Array(arr) => format_array_len(&arr.len, const_exprs, 0).as_deref() == Some("0"),
+        Type::Array(arr) => {
+            format_c_int_expr(&arr.len, ctx, 0).as_deref() == Some("0")
+                && type_align(&arr.elem, ctx, depth + 1) == Some(1)
+        }
         Type::Path(tp) if tp.qself.is_none() => {
             if is_phantom_data_path(&tp.path) {
                 return true;
             }
             if let Some(ident) = tp.path.get_ident() {
-                if let Some(aliased) = type_aliases.get(&clean_ident(ident)) {
-                    return is_zst_field_type(aliased, type_aliases, const_exprs, depth + 1);
+                if let Some(aliased) = ctx.lookup_alias(&clean_ident(ident)) {
+                    return is_zst_field_type(aliased, ctx, depth + 1);
                 }
             }
             false
@@ -483,23 +659,21 @@ fn is_option_path(path: &syn::Path) -> bool {
     )
 }
 
-fn is_nullable_ffi_inner<'a>(
-    ty: &'a Type,
-    type_aliases: &'a HashMap<String, &'a Type>,
-    depth: usize,
-) -> bool {
+fn is_nullable_ffi_inner(ty: &Type, ctx: &TypeContext<'_>, depth: usize) -> bool {
     if depth >= MAX_TYPE_ALIAS_DEPTH {
         return false;
     }
     match unwrap_type_wrappers(ty) {
-        Type::Ptr(_) | Type::Reference(_) | Type::FnPtr(_) => true,
+        // Raw pointers do not have the nullable-pointer optimization:
+        // `Option<*mut T>` must distinguish `None` from `Some(null_mut())`.
+        Type::Reference(_) | Type::FnPtr(_) => true,
         Type::Path(tp) if tp.qself.is_none() => {
             if is_pointer_wrapper_path(&tp.path) {
                 return true;
             }
             if let Some(ident) = tp.path.get_ident() {
-                if let Some(aliased) = type_aliases.get(&clean_ident(ident)) {
-                    return is_nullable_ffi_inner(aliased, type_aliases, depth + 1);
+                if let Some(aliased) = ctx.lookup_alias(&clean_ident(ident)) {
+                    return is_nullable_ffi_inner(aliased, ctx, depth + 1);
                 }
             }
             false
@@ -516,7 +690,7 @@ fn resolve_type<'a>(mut ty: &'a Type, ctx: &'a TypeContext<'a>) -> &'a Type {
             if tp.qself.is_none() && is_option_path(&tp.path) {
                 if let Some(last) = tp.path.segments.last() {
                     if let Some(inner) = single_generic_type_arg(&last.arguments) {
-                        if is_nullable_ffi_inner(inner, ctx.type_aliases, 0) {
+                        if is_nullable_ffi_inner(inner, ctx, 0) {
                             ty = inner;
                             continue;
                         }
@@ -527,7 +701,7 @@ fn resolve_type<'a>(mut ty: &'a Type, ctx: &'a TypeContext<'a>) -> &'a Type {
                 if let Some(ident) = tp.path.get_ident() {
                     let name = clean_ident(ident);
                     if !ctx.known_types.contains_key(&name) && visited.insert(name.clone()) {
-                        if let Some(aliased) = ctx.type_aliases.get(&name) {
+                        if let Some(aliased) = ctx.lookup_alias(&name) {
                             ty = aliased;
                             continue;
                         }
@@ -625,26 +799,61 @@ fn format_ptr_type(inner: String, is_const: bool) -> String {
     }
 }
 
-fn type_to_c(ty: &Type, ctx: &TypeContext<'_>, in_pointer: bool) -> String {
+fn named_type_to_c(
+    ident: &str,
+    kind: ReprCKind,
+    ctx: &TypeContext<'_>,
+    in_pointer: bool,
+    in_fn_ptr: bool,
+) -> Option<String> {
+    let defined = ctx.defined_types.contains(ident);
+    if !defined {
+        if in_pointer || in_fn_ptr {
+            if let Some(kw) = kind.c_keyword() {
+                return Some(format!("{kw} {ident}"));
+            }
+            if kind == ReprCKind::Enum {
+                return Some(format!("enum {ident}"));
+            }
+        } else if ctx.current_name != Some(ident) {
+            return None;
+        }
+    }
+    Some(ident.to_string())
+}
+
+fn type_to_c(
+    ty: &Type,
+    ctx: &TypeContext<'_>,
+    in_pointer: bool,
+    in_fn_ptr: bool,
+) -> Option<String> {
     let ty = resolve_type(ty, ctx);
     match ty {
-        Type::Tuple(t) if t.elems.is_empty() => "void".to_string(),
-        Type::Never(_) => "void".to_string(),
+        Type::Tuple(t) if t.elems.is_empty() => Some("void".to_string()),
+        Type::Never(_) => Some("void".to_string()),
         Type::Ptr(ptr) => {
-            let inner = type_to_c(&ptr.elem, ctx, true);
+            let inner = type_to_c(&ptr.elem, ctx, true, in_fn_ptr)?;
             let is_const = matches!(ptr.mutability, PointerMutability::Const(_));
-            format_ptr_type(inner, is_const)
+            Some(format_ptr_type(inner, is_const))
         }
         Type::Reference(reference) => {
-            let inner = type_to_c(&reference.elem, ctx, true);
+            let inner = type_to_c(&reference.elem, ctx, true, in_fn_ptr)?;
             let is_const = reference.mutability.is_none();
-            format_ptr_type(inner, is_const)
+            Some(format_ptr_type(inner, is_const))
         }
         Type::Path(tp) if tp.qself.is_none() => {
+            if is_option_path(&tp.path) {
+                eprintln!(
+                    "Skipping unsupported Option type `{}`: raw-pointer Options are not a nullable ABI",
+                    path_to_string(&tp.path)
+                );
+                return None;
+            }
             if is_pointer_wrapper_path(&tp.path) {
                 if let Some(last) = tp.path.segments.last() {
                     if let Some(inner) = single_generic_type_arg(&last.arguments) {
-                        return format!("{}*", type_to_c(inner, ctx, true));
+                        return Some(format!("{}*", type_to_c(inner, ctx, true, in_fn_ptr)?));
                     }
                 }
             }
@@ -652,36 +861,32 @@ fn type_to_c(ty: &Type, ctx: &TypeContext<'_>, in_pointer: bool) -> String {
             if let Some(last) = tp.path.segments.last() {
                 let ident = clean_ident(&last.ident);
                 if let Some(&kind) = ctx.known_types.get(&ident) {
-                    if in_pointer && !ctx.defined_types.contains(&ident) {
-                        if let Some(kw) = kind.c_keyword() {
-                            return format!("{kw} {ident}");
-                        }
-                    }
-                    return ident;
+                    return named_type_to_c(&ident, kind, ctx, in_pointer, in_fn_ptr);
                 }
             }
 
             if let Some(c_name) = map_known_scalar_type(&tp.path) {
-                return c_name.to_string();
+                return Some(c_name.to_string());
             }
 
             let raw = path_to_string(&tp.path);
             eprintln!("Could not find C equivalent for {raw}, using void*");
-            "void*".to_string()
+            Some("void*".to_string())
         }
         Type::FnPtr(fn_ptr) => format_fn_ptr(fn_ptr, None, ctx),
         _ => {
             eprintln!("Unsupported Rust type in FFI signature, using void*");
-            "void*".to_string()
+            Some("void*".to_string())
         }
     }
 }
 
-fn format_array_len(
-    expr: &Expr,
-    const_exprs: &HashMap<String, &Expr>,
-    depth: usize,
-) -> Option<String> {
+fn is_simple_c_int_token(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn format_c_int_expr(expr: &Expr, ctx: &TypeContext<'_>, depth: usize) -> Option<String> {
     if depth >= MAX_TYPE_ALIAS_DEPTH {
         return None;
     }
@@ -692,19 +897,29 @@ fn format_array_len(
         },
         Expr::Path(expr_path) if expr_path.qself.is_none() => {
             let ident = expr_path.path.get_ident().map(clean_ident)?;
-            if let Some(const_expr) = const_exprs.get(&ident) {
-                format_array_len(const_expr, const_exprs, depth + 1)
+            if let Some(const_expr) = ctx.lookup_const(&ident) {
+                let expanded = format_c_int_expr(const_expr, ctx, depth + 1)?;
+                if is_simple_c_int_token(&expanded) {
+                    Some(expanded)
+                } else {
+                    Some(format!("({expanded})"))
+                }
             } else {
                 Some(ident)
             }
         }
         Expr::Paren(paren) => {
-            format_array_len(&paren.expr, const_exprs, depth + 1).map(|inner| format!("({inner})"))
+            format_c_int_expr(&paren.expr, ctx, depth + 1).map(|inner| format!("({inner})"))
         }
-        Expr::Group(group) => format_array_len(&group.expr, const_exprs, depth + 1),
+        Expr::Group(group) => format_c_int_expr(&group.expr, ctx, depth + 1),
         Expr::Unary(unary) => match unary.op {
-            UnOp::Neg(_) => format_array_len(&unary.expr, const_exprs, depth + 1)
-                .map(|inner| format!("-{inner}")),
+            UnOp::Neg(_) => format_c_int_expr(&unary.expr, ctx, depth + 1).map(|inner| {
+                if is_simple_c_int_token(&inner) {
+                    format!("-{inner}")
+                } else {
+                    format!("-({inner})")
+                }
+            }),
             _ => None,
         },
         Expr::Binary(bin) => {
@@ -718,51 +933,108 @@ fn format_array_len(
                 BinOp::Shr(_) => ">>",
                 _ => return None,
             };
-            let left = format_array_len(&bin.left, const_exprs, depth + 1)?;
-            let right = format_array_len(&bin.right, const_exprs, depth + 1)?;
+            let left = format_c_int_expr(&bin.left, ctx, depth + 1)?;
+            let right = format_c_int_expr(&bin.right, ctx, depth + 1)?;
             Some(format!("{left} {op} {right}"))
         }
         _ => None,
     }
 }
 
-fn format_fn_ptr_params(fn_ptr: &TypeFnPtr, ctx: &TypeContext<'_>) -> String {
-    let mut parts: Vec<String> = fn_ptr
-        .inputs
-        .iter()
-        .map(|arg| {
-            let arg_name = arg.name.as_ref().map(|(id, _)| clean_ident(id));
-            format_c_decl(&arg.ty, arg_name.as_deref(), ctx)
-        })
-        .collect();
+fn is_postfix_type(ty: &Type, ctx: &TypeContext<'_>) -> bool {
+    // Only arrays need extra parentheses around a pointer declarator
+    // (`int (*p)[4]`). Function-pointer formatting already wraps `(*name)`.
+    matches!(resolve_type(ty, ctx), Type::Array(_))
+}
+
+fn wrap_pointer_declarator(
+    name: Option<&str>,
+    pointee_is_const: bool,
+    needs_parens: bool,
+) -> String {
+    let n = name.unwrap_or("");
+    let star = if pointee_is_const { "const *" } else { "*" };
+    if needs_parens {
+        if n.is_empty() {
+            format!("({star})")
+        } else {
+            format!("({star}{n})")
+        }
+    } else if n.is_empty() {
+        star.to_string()
+    } else {
+        format!("{star} {n}")
+    }
+}
+
+fn format_fn_ptr_params(fn_ptr: &TypeFnPtr, ctx: &TypeContext<'_>) -> Option<String> {
+    let mut parts = Vec::new();
+    for arg in &fn_ptr.inputs {
+        let arg_name = arg.name.as_ref().map(|(id, _)| clean_ident(id));
+        parts.push(format_c_decl(&arg.ty, arg_name.as_deref(), ctx, true)?);
+    }
     if fn_ptr.variadic.is_some() {
         parts.push("...".to_string());
     }
-    parts.join(", ")
+    Some(parts.join(", "))
 }
 
-fn format_fn_ptr(fn_ptr: &TypeFnPtr, name: Option<&str>, ctx: &TypeContext<'_>) -> String {
-    let ret = return_type_to_c(&fn_ptr.output, ctx);
-    let params = format_fn_ptr_params(fn_ptr, ctx);
+fn format_fn_ptr(fn_ptr: &TypeFnPtr, name: Option<&str>, ctx: &TypeContext<'_>) -> Option<String> {
+    let ret = return_type_to_c(&fn_ptr.output, ctx, true)?;
+    let params = format_fn_ptr_params(fn_ptr, ctx)?;
     let star_name = match name {
-        Some(n) => format!("(*{n})"),
+        Some(n) => {
+            let n = if let Some(idx) = n.find('(') {
+                format!(
+                    "{}{}",
+                    n[..idx].split_whitespace().collect::<Vec<_>>().join(""),
+                    &n[idx..]
+                )
+            } else {
+                n.split_whitespace().collect::<Vec<_>>().join("")
+            };
+            format!("(*{n})")
+        }
         None => "(*)".to_string(),
     };
-    format!("{ret} {star_name}({params})")
+    Some(format!("{ret} {star_name}({params})"))
 }
 
-fn format_c_decl(ty: &Type, name: Option<&str>, ctx: &TypeContext<'_>) -> String {
-    let ty = resolve_type(ty, ctx);
+fn is_c_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {
+            chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
+fn format_c_decl(
+    ty: &Type,
+    name: Option<&str>,
+    ctx: &TypeContext<'_>,
+    in_fn_ptr: bool,
+) -> Option<String> {
+    format_c_decl_resolved(resolve_type(ty, ctx), name, ctx, in_fn_ptr)
+}
+
+fn format_c_decl_resolved(
+    ty: &Type,
+    name: Option<&str>,
+    ctx: &TypeContext<'_>,
+    in_fn_ptr: bool,
+) -> Option<String> {
     match ty {
         Type::Array(TypeArray { elem, len, .. }) => {
             let mut dims = Vec::new();
             let mut current_elem = elem.as_ref();
-            let Some(first_dim) = format_array_len(len, ctx.const_exprs, 0) else {
+            let Some(first_dim) = format_c_int_expr(len, ctx, 0) else {
                 eprintln!("Unsupported array length expression in FFI signature, using void*");
-                return match name {
+                return Some(match name {
                     Some(n) => format!("void* {n}"),
                     None => "void*".to_string(),
-                };
+                });
             };
             dims.push(format!("[{first_dim}]"));
             loop {
@@ -771,51 +1043,198 @@ fn format_c_decl(ty: &Type, name: Option<&str>, ctx: &TypeContext<'_>) -> String
                     current_elem = resolved_elem;
                     break;
                 };
-                let Some(dim) = format_array_len(&inner.len, ctx.const_exprs, 0) else {
+                let Some(dim) = format_c_int_expr(&inner.len, ctx, 0) else {
                     eprintln!("Unsupported array length expression in FFI signature, using void*");
-                    return match name {
+                    return Some(match name {
                         Some(n) => format!("void* {n}"),
                         None => "void*".to_string(),
-                    };
+                    });
                 };
                 dims.push(format!("[{dim}]"));
                 current_elem = inner.elem.as_ref();
             }
-            let base = type_to_c(current_elem, ctx, false);
             let dims_str = dims.concat();
-            match name {
-                Some(n) => format!("{base} {n}{dims_str}"),
-                None => format!("{base}{dims_str}"),
-            }
+            let decl = match name {
+                Some(n) => format!("{n}{dims_str}"),
+                None => dims_str,
+            };
+            format_c_decl(current_elem, Some(&decl), ctx, in_fn_ptr)
         }
         Type::FnPtr(fn_ptr) => format_fn_ptr(fn_ptr, name, ctx),
+        Type::Ptr(ptr) => {
+            let is_const = matches!(ptr.mutability, PointerMutability::Const(_));
+            let wrapped = wrap_pointer_declarator(name, is_const, is_postfix_type(&ptr.elem, ctx));
+            format_c_decl(&ptr.elem, Some(&wrapped), ctx, in_fn_ptr)
+        }
+        Type::Reference(reference) => {
+            let is_const = reference.mutability.is_none();
+            let wrapped =
+                wrap_pointer_declarator(name, is_const, is_postfix_type(&reference.elem, ctx));
+            format_c_decl(&reference.elem, Some(&wrapped), ctx, in_fn_ptr)
+        }
+        Type::Path(tp) if tp.qself.is_none() && is_pointer_wrapper_path(&tp.path) => {
+            let last = tp.path.segments.last()?;
+            let inner = single_generic_type_arg(&last.arguments)?;
+            let wrapped = wrap_pointer_declarator(name, false, is_postfix_type(inner, ctx));
+            format_c_decl(inner, Some(&wrapped), ctx, in_fn_ptr)
+        }
         _ => {
-            let c_ty = type_to_c(ty, ctx, false);
-            match name {
-                Some(n) => format!("{c_ty} {n}"),
-                None => c_ty,
+            let peeled_pointer = name.is_some_and(|n| {
+                let n = n.trim();
+                n.starts_with('*')
+                    || n.starts_with("const *")
+                    || n.starts_with("(*")
+                    || n.starts_with("(const")
+            });
+            let c_ty = type_to_c(ty, ctx, peeled_pointer, in_fn_ptr)?;
+            let raw = match name {
+                Some(n) if !n.is_empty() => format!("{c_ty} {n}"),
+                Some(_) | None => c_ty,
+            };
+            Some(shift_pointer_stars(raw))
+        }
+    }
+}
+
+/// Rewrite `T *name` / `T const *name` into the existing `T* name` / `const T* name` style
+/// when the declarator is a plain identifier (not a function or array declarator).
+fn split_trailing_name(decl: &str) -> Option<(&str, &str)> {
+    let decl = decl.trim();
+    if decl.ends_with(')') {
+        let mut depth = 0i32;
+        let bytes = decl.as_bytes();
+        let mut open = None;
+        for (i, &b) in bytes.iter().enumerate().rev() {
+            match b {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
-    }
-}
-
-fn return_type_to_c(output: &ReturnType, ctx: &TypeContext<'_>) -> String {
-    match output {
-        ReturnType::Default => "void".to_string(),
-        ReturnType::Type(_, ty) => type_to_c(ty, ctx, false),
-    }
-}
-
-fn format_enum_discriminant(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Lit(expr_lit) => match &expr_lit.lit {
-            Lit::Int(i) => Some(i.to_string()),
-            _ => None,
-        },
-        Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => {
-            format_enum_discriminant(&unary.expr).map(|v| format!("-{v}"))
+        let open = open?;
+        let prefix = &decl[..open];
+        let ident_start = prefix
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|j| j + 1)
+            .unwrap_or(0);
+        if ident_start < prefix.len() && is_c_ident(&prefix[ident_start..]) {
+            return Some((decl[..ident_start].trim(), &decl[ident_start..]));
         }
-        _ => None,
+        return None;
+    }
+    let ident_start = decl
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|j| j + 1)
+        .unwrap_or(0);
+    if ident_start < decl.len() && is_c_ident(&decl[ident_start..]) {
+        Some((decl[..ident_start].trim(), &decl[ident_start..]))
+    } else {
+        None
+    }
+}
+
+fn rewrite_const_pointer_to_array(decl: String) -> String {
+    // `*const [T; N]` should be `const T (*name)[N]`, not `T (const *name)[N]`.
+    const MARKER: &str = "(const *";
+    if let Some(idx) = decl.find(MARKER) {
+        let base = decl[..idx].trim();
+        let rest = decl[idx + MARKER.len()..].trim_start();
+        if base.starts_with("const ") {
+            format!("{base} (*{rest}")
+        } else {
+            format!("const {base} (*{rest}")
+        }
+    } else {
+        decl
+    }
+}
+
+fn shift_pointer_stars(decl: String) -> String {
+    let decl = rewrite_const_pointer_to_array(decl);
+    // Leave function-pointer and pointer-to-array declarators (`(*p)`, `(*p)[4]`) alone.
+    if decl.contains("(*") || decl.contains("(const") {
+        return decl;
+    }
+    let Some((ty, name)) = split_trailing_name(&decl) else {
+        return decl;
+    };
+    let name_ident = name.split('(').next().unwrap_or(name);
+    if name_ident.contains('*') {
+        return decl;
+    }
+    let type_tokens: Vec<&str> = ty.split_whitespace().collect();
+    if type_tokens.is_empty() {
+        return decl;
+    }
+    let mut parts: Vec<String> = type_tokens.iter().map(|s| s.to_string()).collect();
+    let mut flat = Vec::new();
+    for part in &parts {
+        let mut s = part.as_str();
+        let mut prefix = String::new();
+        while let Some(stripped) = s.strip_suffix('*') {
+            prefix.insert(0, '*');
+            s = stripped;
+        }
+        if !s.is_empty() {
+            flat.push(s.to_string());
+        }
+        for _ in prefix.chars() {
+            flat.push("*".to_string());
+        }
+    }
+    parts = flat;
+
+    // Rewrite east-const on a simple base type (`Item const **`) to west-const
+    // (`const Item**`), matching the existing header style.
+    if let Some(const_idx) = parts.iter().position(|p| p == "const") {
+        let base = &parts[..const_idx];
+        let after = &parts[const_idx + 1..];
+        if const_idx > 0
+            && after.first().is_some_and(|p| p == "*")
+            && base.iter().all(|p| p != "*" && p != "const")
+        {
+            let mut rebuilt = vec!["const".to_string()];
+            rebuilt.extend(base.iter().cloned());
+            rebuilt.extend(after.iter().cloned());
+            parts = rebuilt;
+        }
+    }
+
+    let mut type_str = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        if part == "*" {
+            type_str.push('*');
+        } else if part == "const" {
+            if !type_str.is_empty() && !type_str.ends_with('*') && !type_str.ends_with(' ') {
+                type_str.push(' ');
+            }
+            if type_str.ends_with('*') {
+                type_str.push(' ');
+            }
+            type_str.push_str("const");
+            if i + 1 < parts.len() && parts[i + 1] != "*" {
+                type_str.push(' ');
+            }
+        } else {
+            if !type_str.is_empty() && !type_str.ends_with(' ') {
+                type_str.push(' ');
+            }
+            type_str.push_str(part);
+        }
+    }
+    format!("{type_str} {name}")
+}
+
+fn return_type_to_c(output: &ReturnType, ctx: &TypeContext<'_>, in_fn_ptr: bool) -> Option<String> {
+    match output {
+        ReturnType::Default => Some("void".to_string()),
+        ReturnType::Type(_, ty) => type_to_c(ty, ctx, false, in_fn_ptr),
     }
 }
 
@@ -825,10 +1244,9 @@ struct TypeDeps {
     pointer: Vec<String>,
 }
 
-fn collect_type_deps<'a>(
-    ty: &'a Type,
-    known_types: &'a HashMap<String, ReprCKind>,
-    type_aliases: &'a HashMap<String, &'a Type>,
+fn collect_type_deps(
+    ty: &Type,
+    ctx: &TypeContext<'_>,
     in_pointer: bool,
     deps: &mut TypeDeps,
     depth: usize,
@@ -837,41 +1255,23 @@ fn collect_type_deps<'a>(
         return;
     }
     match unwrap_type_wrappers(ty) {
-        Type::Array(arr) => collect_type_deps(
-            &arr.elem,
-            known_types,
-            type_aliases,
-            in_pointer,
-            deps,
-            depth + 1,
-        ),
-        Type::Ptr(ptr) => {
-            collect_type_deps(&ptr.elem, known_types, type_aliases, true, deps, depth + 1)
-        }
-        Type::Reference(r) => {
-            collect_type_deps(&r.elem, known_types, type_aliases, true, deps, depth + 1)
-        }
+        Type::Array(arr) => collect_type_deps(&arr.elem, ctx, in_pointer, deps, depth + 1),
+        Type::Ptr(ptr) => collect_type_deps(&ptr.elem, ctx, true, deps, depth + 1),
+        Type::Reference(r) => collect_type_deps(&r.elem, ctx, true, deps, depth + 1),
         Type::FnPtr(fn_ptr) => {
             for arg in &fn_ptr.inputs {
-                collect_type_deps(&arg.ty, known_types, type_aliases, true, deps, depth + 1);
+                collect_type_deps(&arg.ty, ctx, true, deps, depth + 1);
             }
             if let ReturnType::Type(_, ret_ty) = &fn_ptr.output {
-                collect_type_deps(ret_ty, known_types, type_aliases, true, deps, depth + 1);
+                collect_type_deps(ret_ty, ctx, true, deps, depth + 1);
             }
         }
         Type::Path(tp) if tp.qself.is_none() => {
             if is_option_path(&tp.path) {
                 if let Some(last) = tp.path.segments.last() {
                     if let Some(inner) = single_generic_type_arg(&last.arguments) {
-                        if is_nullable_ffi_inner(inner, type_aliases, 0) {
-                            collect_type_deps(
-                                inner,
-                                known_types,
-                                type_aliases,
-                                true,
-                                deps,
-                                depth + 1,
-                            );
+                        if is_nullable_ffi_inner(inner, ctx, 0) {
+                            collect_type_deps(inner, ctx, true, deps, depth + 1);
                             return;
                         }
                     }
@@ -880,14 +1280,14 @@ fn collect_type_deps<'a>(
             if is_pointer_wrapper_path(&tp.path) {
                 if let Some(last) = tp.path.segments.last() {
                     if let Some(inner) = single_generic_type_arg(&last.arguments) {
-                        collect_type_deps(inner, known_types, type_aliases, true, deps, depth + 1);
+                        collect_type_deps(inner, ctx, true, deps, depth + 1);
                         return;
                     }
                 }
             }
             if let Some(last) = tp.path.segments.last() {
                 let ident = clean_ident(&last.ident);
-                if known_types.contains_key(&ident) {
+                if ctx.known_types.contains_key(&ident) {
                     if in_pointer {
                         deps.pointer.push(ident);
                     } else {
@@ -896,15 +1296,8 @@ fn collect_type_deps<'a>(
                     return;
                 }
                 if tp.path.get_ident().is_some() {
-                    if let Some(aliased) = type_aliases.get(&ident) {
-                        collect_type_deps(
-                            aliased,
-                            known_types,
-                            type_aliases,
-                            in_pointer,
-                            deps,
-                            depth + 1,
-                        );
+                    if let Some(aliased) = ctx.lookup_alias(&ident) {
+                        collect_type_deps(aliased, ctx, in_pointer, deps, depth + 1);
                     }
                 }
             }
@@ -919,6 +1312,11 @@ enum ReprCItem<'a> {
     Union(&'a ItemUnion),
 }
 
+struct ScopedReprCItem<'a> {
+    module: String,
+    item: ReprCItem<'a>,
+}
+
 impl ReprCItem<'_> {
     fn name(&self) -> String {
         match self {
@@ -928,42 +1326,23 @@ impl ReprCItem<'_> {
         }
     }
 
-    fn deps<'a>(
-        &self,
-        known_types: &HashMap<String, ReprCKind>,
-        type_aliases: &'a HashMap<String, &'a Type>,
-        const_exprs: &'a HashMap<String, &'a Expr>,
-    ) -> TypeDeps {
+    fn deps(&self, ctx: &TypeContext<'_>) -> TypeDeps {
         let mut deps = TypeDeps::default();
         match self {
             ReprCItem::Enum(_) => {}
             ReprCItem::Struct(it) => {
                 if let Fields::Named(fields) = &it.fields {
                     for field in &fields.named {
-                        if !is_zst_field_type(&field.ty, type_aliases, const_exprs, 0) {
-                            collect_type_deps(
-                                &field.ty,
-                                known_types,
-                                type_aliases,
-                                false,
-                                &mut deps,
-                                0,
-                            );
+                        if !is_zst_field_type(&field.ty, ctx, 0) {
+                            collect_type_deps(&field.ty, ctx, false, &mut deps, 0);
                         }
                     }
                 }
             }
             ReprCItem::Union(it) => {
                 for field in &it.fields.named {
-                    if !is_zst_field_type(&field.ty, type_aliases, const_exprs, 0) {
-                        collect_type_deps(
-                            &field.ty,
-                            known_types,
-                            type_aliases,
-                            false,
-                            &mut deps,
-                            0,
-                        );
+                    if !is_zst_field_type(&field.ty, ctx, 0) {
+                        collect_type_deps(&field.ty, ctx, false, &mut deps, 0);
                     }
                 }
             }
@@ -976,23 +1355,32 @@ impl ReprCItem<'_> {
 /// dependents, while preferring to place pointer targets (and enums) earlier
 /// whenever doing so does not conflict with value dependencies.
 fn order_repr_c_items<'a>(
-    items: Vec<ReprCItem<'a>>,
+    items: Vec<ScopedReprCItem<'a>>,
     known_types: &HashMap<String, ReprCKind>,
-    type_aliases: &'a HashMap<String, &'a Type>,
-    const_exprs: &'a HashMap<String, &'a Expr>,
-) -> Vec<ReprCItem<'a>> {
+    type_aliases: &'a HashMap<String, HashMap<String, &'a Type>>,
+    const_exprs: &'a HashMap<String, HashMap<String, &'a Expr>>,
+) -> Vec<ScopedReprCItem<'a>> {
     let n = items.len();
     let mut name_to_idx: HashMap<String, usize> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
-        name_to_idx.entry(item.name()).or_insert(idx);
+        name_to_idx.entry(item.item.name()).or_insert(idx);
     }
 
+    let defined_types = HashSet::new();
     let mut hard_in_degree = vec![0usize; n];
     let mut hard_dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut soft_deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
 
     for (idx, item) in items.iter().enumerate() {
-        let deps = item.deps(known_types, type_aliases, const_exprs);
+        let ctx = TypeContext {
+            known_types,
+            defined_types: &defined_types,
+            type_aliases,
+            const_exprs,
+            module: &item.module,
+            current_name: None,
+        };
+        let deps = item.item.deps(&ctx);
         let mut seen_hard = HashSet::new();
         for dep in deps.value {
             if let Some(&dep_idx) = name_to_idx.get(&dep) {
@@ -1054,14 +1442,28 @@ fn order_repr_c_items<'a>(
         }
     }
 
-    let mut slots: Vec<Option<ReprCItem<'a>>> = items.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<ScopedReprCItem<'a>>> = items.into_iter().map(Some).collect();
     order
         .into_iter()
         .filter_map(|idx| slots[idx].take())
         .collect()
 }
 
-fn format_enum_declaration(item: &ItemEnum) -> Option<String> {
+fn format_layout_prefix(kind: &str, typename: &str, attrs: &[Attribute]) -> Option<String> {
+    let info = parse_repr_c_info(attrs).unwrap_or_default();
+    match info.attribute() {
+        Some(attr) if attr.is_empty() => Some(format!("{kind} {typename}")),
+        Some(attr) => Some(format!("{kind} {attr} {typename}")),
+        None => {
+            eprintln!(
+                "Skipping #[repr(C)] {kind} `{typename}`: packed(N) or an explicit integer representation cannot be emitted as a compatible C layout"
+            );
+            None
+        }
+    }
+}
+
+fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<String> {
     if !item.generics.params.is_empty() {
         eprintln!(
             "Skipping generic #[repr(C)] enum `{}`: C does not support generics",
@@ -1071,6 +1473,7 @@ fn format_enum_declaration(item: &ItemEnum) -> Option<String> {
     }
 
     let typename = clean_ident(&item.ident);
+    let prefix = format_layout_prefix("enum", &typename, &item.attrs)?;
     if item.variants.is_empty() {
         eprintln!("Skipping uninhabited #[repr(C)] enum `{typename}`: C enums cannot be empty");
         return None;
@@ -1086,20 +1489,21 @@ fn format_enum_declaration(item: &ItemEnum) -> Option<String> {
             return None;
         }
         let v_name = clean_ident(&variant.ident);
-        let mut pushed = false;
         if let Some((_, expr)) = &variant.discriminant {
-            if let Some(val) = format_enum_discriminant(expr) {
-                variants.push(format!("{v_name} = {val}"));
-                pushed = true;
-            }
-        }
-        if !pushed {
+            let Some(val) = format_c_int_expr(expr, ctx, 0) else {
+                eprintln!(
+                    "Skipping #[repr(C)] enum `{typename}`: unsupported discriminant on `{v_name}`"
+                );
+                return None;
+            };
+            variants.push(format!("{v_name} = {val}"));
+        } else {
             variants.push(v_name);
         }
     }
 
     Some(format!(
-        "typedef enum {typename} {{ {} }} {typename};",
+        "typedef {prefix} {{ {} }} {typename};",
         variants.join(", ")
     ))
 }
@@ -1114,38 +1518,39 @@ fn format_struct_declaration(item: &ItemStruct, ctx: &TypeContext<'_>) -> Option
     }
 
     let typename = clean_ident(&item.ident);
+    let prefix = format_layout_prefix("struct", &typename, &item.attrs)?;
     match &item.fields {
-        Fields::Unit => Some(format!("typedef struct {typename} {typename};")),
+        Fields::Unit => Some(format!("typedef {prefix} {typename};")),
         Fields::Unnamed(fields) => {
             let has_non_zst = fields
                 .unnamed
                 .iter()
-                .any(|f| !is_zst_field_type(&f.ty, ctx.type_aliases, ctx.const_exprs, 0));
+                .any(|f| !is_zst_field_type(&f.ty, ctx, 0));
             if has_non_zst {
                 eprintln!(
                     "Skipping #[repr(C)] tuple struct `{typename}`: C structs require named fields"
                 );
                 None
             } else {
-                Some(format!("typedef struct {typename} {typename};"))
+                Some(format!("typedef {prefix} {typename};"))
             }
         }
         Fields::Named(fields) => {
             let non_zst_fields: Vec<_> = fields
                 .named
                 .iter()
-                .filter(|f| !is_zst_field_type(&f.ty, ctx.type_aliases, ctx.const_exprs, 0))
+                .filter(|f| !is_zst_field_type(&f.ty, ctx, 0))
                 .collect();
 
             if non_zst_fields.is_empty() {
-                return Some(format!("typedef struct {typename} {typename};"));
+                return Some(format!("typedef {prefix} {typename};"));
             }
 
-            let mut decl = format!("typedef struct {typename} {{ ");
+            let mut decl = format!("typedef {prefix} {{ ");
             for field in non_zst_fields {
                 if let Some(ident) = &field.ident {
                     let field_name = clean_ident(ident);
-                    let field_decl = format_c_decl(&field.ty, Some(&field_name), ctx);
+                    let field_decl = format_c_decl(&field.ty, Some(&field_name), ctx, false)?;
                     decl.push_str(&field_decl);
                     decl.push_str("; ");
                 }
@@ -1166,28 +1571,33 @@ fn format_union_declaration(item: &ItemUnion, ctx: &TypeContext<'_>) -> Option<S
     }
 
     let typename = clean_ident(&item.ident);
+    let prefix = format_layout_prefix("union", &typename, &item.attrs)?;
     let non_zst_fields: Vec<_> = item
         .fields
         .named
         .iter()
-        .filter(|f| !is_zst_field_type(&f.ty, ctx.type_aliases, ctx.const_exprs, 0))
+        .filter(|f| !is_zst_field_type(&f.ty, ctx, 0))
         .collect();
     if non_zst_fields.is_empty() {
         eprintln!("Skipping empty #[repr(C)] union `{typename}`: C unions require members");
         return None;
     }
 
-    let mut decl = format!("typedef union {typename} {{ ");
+    let mut decl = format!("typedef {prefix} {{ ");
     for field in non_zst_fields {
         if let Some(ident) = &field.ident {
             let field_name = clean_ident(ident);
-            let field_decl = format_c_decl(&field.ty, Some(&field_name), ctx);
+            let field_decl = format_c_decl(&field.ty, Some(&field_name), ctx, false)?;
             decl.push_str(&field_decl);
             decl.push_str("; ");
         }
     }
     decl.push_str(&format!("}} {typename};"));
     Some(decl)
+}
+
+fn is_array_type(ty: &Type, ctx: &TypeContext<'_>) -> bool {
+    matches!(resolve_type(ty, ctx), Type::Array(_))
 }
 
 fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String> {
@@ -1203,11 +1613,23 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
     let mut params = Vec::new();
     for (idx, input) in item.sig.inputs.iter().enumerate() {
         if let FnArg::Typed(pat_type) = input {
+            if is_array_type(&pat_type.ty, ctx) {
+                eprintln!(
+                    "Skipping #[no_mangle] function `{fn_name}`: array-valued parameters are not ABI-compatible with C"
+                );
+                return None;
+            }
             let param_name = match pat_type.pat.as_ref() {
                 Pat::Ident(pat_ident) => clean_ident(&pat_ident.ident),
                 _ => format!("arg{idx}"),
             };
-            params.push(format_c_decl(&pat_type.ty, Some(&param_name), ctx));
+            let Some(param) = format_c_decl(&pat_type.ty, Some(&param_name), ctx, false) else {
+                eprintln!(
+                    "Skipping #[no_mangle] function `{fn_name}`: parameter `{param_name}` uses an unsupported or unemitted type"
+                );
+                return None;
+            };
+            params.push(param);
         }
     }
 
@@ -1216,19 +1638,19 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
     }
 
     let params_str = params.join(", ");
+    let fn_declarator = format!("{fn_name}({params_str})");
 
     if let ReturnType::Type(_, ret_ty) = &item.sig.output {
-        if let Type::FnPtr(fn_ptr) = resolve_type(ret_ty, ctx) {
-            let inner_ret = return_type_to_c(&fn_ptr.output, ctx);
-            let cb_params = format_fn_ptr_params(fn_ptr, ctx);
-            return Some(format!(
-                "extern {inner_ret} (*{fn_name}({params_str}))({cb_params});"
-            ));
-        }
+        let Some(decl) = format_c_decl(ret_ty, Some(&fn_declarator), ctx, false) else {
+            eprintln!(
+                "Skipping #[no_mangle] function `{fn_name}`: return type is unsupported or was not emitted"
+            );
+            return None;
+        };
+        return Some(format!("extern {decl};"));
     }
 
-    let ret_c = return_type_to_c(&item.sig.output, ctx);
-    Some(format!("extern {ret_c} {fn_name}({params_str});"))
+    Some(format!("extern void {fn_declarator};"))
 }
 
 /// Parses `input_src` and its submodules, returning C declarations for
@@ -1257,36 +1679,51 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
 pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
     let mut visited = HashSet::new();
     let mut all_items = Vec::new();
-    collect_items_from_file(input_src, true, &mut visited, &mut all_items)?;
+    collect_items_from_file(input_src, true, "", &mut visited, &mut all_items)?;
 
     let mut known_types = HashMap::new();
-    let mut type_aliases = HashMap::new();
-    let mut const_exprs = HashMap::new();
+    let mut type_aliases: HashMap<String, HashMap<String, &Type>> = HashMap::new();
+    let mut const_exprs: HashMap<String, HashMap<String, &Expr>> = HashMap::new();
     let mut repr_c_items = Vec::new();
-    let mut no_mangle_fns = Vec::new();
+    let mut no_mangle_fns: Vec<(&ItemFn, String)> = Vec::new();
 
-    for item in &all_items {
-        match item {
+    for collected in &all_items {
+        match &collected.item {
             Item::Enum(it) if has_repr_c_attr(&it.attrs) => {
                 known_types.insert(clean_ident(&it.ident), ReprCKind::Enum);
-                repr_c_items.push(ReprCItem::Enum(it));
+                repr_c_items.push(ScopedReprCItem {
+                    module: collected.module.clone(),
+                    item: ReprCItem::Enum(it),
+                });
             }
             Item::Struct(it) if has_repr_c_attr(&it.attrs) => {
                 known_types.insert(clean_ident(&it.ident), ReprCKind::Struct);
-                repr_c_items.push(ReprCItem::Struct(it));
+                repr_c_items.push(ScopedReprCItem {
+                    module: collected.module.clone(),
+                    item: ReprCItem::Struct(it),
+                });
             }
             Item::Union(it) if has_repr_c_attr(&it.attrs) => {
                 known_types.insert(clean_ident(&it.ident), ReprCKind::Union);
-                repr_c_items.push(ReprCItem::Union(it));
+                repr_c_items.push(ScopedReprCItem {
+                    module: collected.module.clone(),
+                    item: ReprCItem::Union(it),
+                });
             }
             Item::Type(it) if it.generics.params.is_empty() => {
-                type_aliases.insert(clean_ident(&it.ident), it.ty.as_ref());
+                type_aliases
+                    .entry(collected.module.clone())
+                    .or_default()
+                    .insert(clean_ident(&it.ident), it.ty.as_ref());
             }
             Item::Const(it) if it.generics.params.is_empty() => {
-                const_exprs.insert(clean_ident(&it.ident), it.expr.as_ref());
+                const_exprs
+                    .entry(collected.module.clone())
+                    .or_default()
+                    .insert(clean_ident(&it.ident), it.expr.as_ref());
             }
             Item::Fn(it) if has_no_mangle_attr(&it.attrs) => {
-                no_mangle_fns.push(it);
+                no_mangle_fns.push((it, collected.module.clone()));
             }
             _ => {}
         }
@@ -1295,16 +1732,18 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
     let mut defined_types = HashSet::new();
     let mut c_declarations = Vec::new();
 
-    for repr_item in order_repr_c_items(repr_c_items, &known_types, &type_aliases, &const_exprs) {
-        let item_name = repr_item.name();
+    for scoped in order_repr_c_items(repr_c_items, &known_types, &type_aliases, &const_exprs) {
+        let item_name = scoped.item.name();
         let ctx = TypeContext {
             known_types: &known_types,
             defined_types: &defined_types,
             type_aliases: &type_aliases,
             const_exprs: &const_exprs,
+            module: &scoped.module,
+            current_name: Some(&item_name),
         };
-        let decl = match repr_item {
-            ReprCItem::Enum(it) => format_enum_declaration(it),
+        let decl = match scoped.item {
+            ReprCItem::Enum(it) => format_enum_declaration(it, &ctx),
             ReprCItem::Struct(it) => format_struct_declaration(it, &ctx),
             ReprCItem::Union(it) => format_union_declaration(it, &ctx),
         };
@@ -1314,13 +1753,15 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
         }
     }
 
-    let ctx = TypeContext {
-        known_types: &known_types,
-        defined_types: &defined_types,
-        type_aliases: &type_aliases,
-        const_exprs: &const_exprs,
-    };
-    for fn_item in no_mangle_fns {
+    for (fn_item, module) in no_mangle_fns {
+        let ctx = TypeContext {
+            known_types: &known_types,
+            defined_types: &defined_types,
+            type_aliases: &type_aliases,
+            const_exprs: &const_exprs,
+            module: &module,
+            current_name: None,
+        };
         if let Some(d) = format_fn_declaration(fn_item, &ctx) {
             c_declarations.push(d);
         }
@@ -1657,7 +2098,7 @@ mod win_tests {
         // Types are emitted before functions, even when defined later in the source file.
         let struct_idx = decls
             .iter()
-            .position(|d| d.starts_with("typedef struct LaterStruct"))
+            .position(|d| d.contains("LaterStruct {") && d.starts_with("typedef struct"))
             .expect("LaterStruct declaration missing");
         let fn_idx = decls
             .iter()
@@ -1668,7 +2109,7 @@ mod win_tests {
         assert!(decls.contains(&String::from("typedef struct OpaqueHandle OpaqueHandle;")));
         assert!(decls.contains(&String::from("typedef struct UnitOpaque UnitOpaque;")));
         assert!(decls.contains(&String::from(
-            "typedef struct LaterStruct { int tag; unsigned char bytes[16]; unsigned char alias_buf[8]; unsigned char expr_buf[2 * 4]; int matrix[2][4]; int (*callback)(int code, const char* msg); } LaterStruct;"
+            "typedef struct __attribute__((aligned(8))) LaterStruct { int tag; unsigned char bytes[16]; unsigned char alias_buf[8]; unsigned char expr_buf[2 * 4]; int matrix[2][4]; int (*callback)(int code, const char* msg); } LaterStruct;"
         )));
         assert!(decls.contains(&String::from(
             "typedef union ValueUnion { long long as_i64; unsigned long long as_u64; double as_f64; } ValueUnion;"
@@ -1773,6 +2214,7 @@ pub struct CycleB {
         let dir = TempDir::new("nested_mods");
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         std::fs::create_dir_all(dir.path().join("custom")).unwrap();
+        std::fs::create_dir_all(dir.path().join("inline_mod")).unwrap();
         std::fs::write(
             dir.path().join("lib.rs"),
             r#"
@@ -1784,6 +2226,9 @@ mod custom_mod;
 mod inline_mod {
     #[unsafe(no_mangle)]
     pub extern "C" fn from_inline(r#type: i32) -> i32 { r#type }
+
+    #[path = "leaf.rs"]
+    mod leaf;
 }
 "#,
         )
@@ -1814,6 +2259,14 @@ pub extern "C" fn from_custom_path() -> bool { true }
 "#,
         )
         .unwrap();
+        std::fs::write(
+            dir.path().join("inline_mod").join("leaf.rs"),
+            r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn from_inline_path() -> u8 { 3 }
+"#,
+        )
+        .unwrap();
 
         let out_header = dir.path().join("out.h");
         try_write_c_header(&dir.path().join("lib.rs"), &out_header).unwrap();
@@ -1823,6 +2276,7 @@ pub extern "C" fn from_custom_path() -> bool { true }
         assert!(written.contains("extern unsigned int from_leaf();"));
         assert!(written.contains("extern int from_inline(int type);"));
         assert!(written.contains("extern bool from_custom_path();"));
+        assert!(written.contains("extern unsigned char from_inline_path();"));
     }
 
     #[test]
@@ -1857,15 +2311,31 @@ pub union EmptyUnion {
 
 #[unsafe(no_mangle)]
 pub fn generic_fn<T>(x: T) -> T { x }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn consume_tuple(p: TupleStruct) { let _ = p; }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn consume_tuple_ptr(p: *mut TupleStruct) { let _ = p; }
 "#,
         )
         .unwrap();
 
         let decls = try_get_c_declarations(&entry).unwrap();
         assert!(
-            decls.is_empty(),
-            "Expected no C declarations, got {decls:?}"
+            !decls.iter().any(|d| d.contains("TupleStruct {")
+                || d.contains("TransparentOnly")
+                || d.contains("GenericStruct")
+                || d.contains("TaggedEnum")
+                || d.contains("EmptyEnum")
+                || d.contains("EmptyUnion")
+                || d.contains("generic_fn")
+                || d.contains("consume_tuple(")),
+            "Unexpected declarations: {decls:?}"
         );
+        assert!(decls.contains(&String::from(
+            "extern void consume_tuple_ptr(struct TupleStruct* p);"
+        )));
     }
 
     #[test]
@@ -1989,7 +2459,8 @@ pub extern "C" fn shared_once() {}
 use core::ptr::NonNull;
 
 pub type PtrAlias = *mut Item;
-pub type OptPtrAlias = Option<PtrAlias>;
+pub type OptPtrAlias = Option<NonNull<Item>>;
+pub type OptRawPtrAlias = Option<*mut Item>;
 
 #[repr(C, packed)]
 pub struct PackedPair {
@@ -2036,19 +2507,24 @@ pub extern "C" fn kept_under_cfg_not_test(
 #[cfg(all(target_os = "linux", test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn excluded_under_cfg_all_test() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takes_option_raw_pointer(p: OptRawPtrAlias) {
+    let _ = p;
+}
 "#,
         )
         .unwrap();
 
         let decls = try_get_c_declarations(&entry).unwrap();
         assert!(decls.contains(&String::from(
-            "typedef struct PackedPair { unsigned char a; unsigned int b; } PackedPair;"
+            "typedef struct __attribute__((packed)) PackedPair { unsigned char a; unsigned int b; } PackedPair;"
         )));
         assert!(decls.contains(&String::from(
-            "typedef struct Item { unsigned char buf[16]; short big[1024]; } Item;"
+            "typedef struct __attribute__((aligned(16))) Item { unsigned char buf[16]; short big[1024]; } Item;"
         )));
         assert!(decls.contains(&String::from(
-            "typedef enum Flags { None = 0, Read = 0x01, Err = -5 } Flags;"
+            "typedef enum Flags { None = 0, Read = 1, Err = -5 } Flags;"
         )));
         assert!(decls.contains(&String::from(
             "extern PackedPair* kept_under_cfg_not_test(Item* owned, Item* alloc_owned, Item* opt_nn, Item* opt_mut_ref, Item* alias_arg, Item* const* const_to_mut, const Item** mut_to_const);"
@@ -2057,6 +2533,150 @@ pub extern "C" fn excluded_under_cfg_all_test() {}
             !decls
                 .iter()
                 .any(|d| d.contains("excluded_under_cfg_all_test"))
+        );
+        assert!(!decls.iter().any(|d| d.contains("takes_option_raw_pointer")));
+    }
+
+    #[test]
+    fn copilot_review_layout_and_scope_fixes() {
+        let dir = TempDir::new("copilot_fixes");
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            r#"
+mod a;
+mod b;
+
+pub const N: usize = 1 + 2;
+
+#[repr(C)]
+pub struct ExprArray {
+    pub data: [u8; N * 2],
+}
+
+#[repr(C)]
+pub struct AlignPad {
+    pub a: u8,
+    pub padding: [u64; 0],
+    pub b: u8,
+}
+
+#[repr(C)]
+pub enum ShiftFlags {
+    A = 1 << 3,
+    B,
+}
+
+#[repr(C)]
+pub enum BadDisc {
+    A = {
+        let x = 1;
+        x
+    },
+    B,
+}
+
+#[repr(C)]
+pub struct Node {
+    pub cb: extern "C" fn(Node),
+}
+
+#[repr(C)]
+pub struct Callbacks {
+    pub table: [extern "C" fn(i32) -> i32; 2],
+    pub ptr: *mut extern "C" fn(i32) -> i32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takes_array(arg: [u8; 4]) {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takes_array_ok(arg: *const [u8; 4]) {}
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("a.rs"),
+            r#"
+pub const N: usize = 4;
+
+#[repr(C)]
+pub struct ABuf {
+    pub data: [u8; N],
+}
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("b.rs"),
+            r#"
+pub const N: usize = 8;
+
+#[repr(C)]
+pub struct BBuf {
+    pub data: [u8; N],
+}
+"#,
+        )
+        .unwrap();
+
+        let decls = try_get_c_declarations(&dir.path().join("lib.rs")).unwrap();
+        assert!(
+            decls.contains(&String::from(
+                "typedef struct ExprArray { unsigned char data[(1 + 2) * 2]; } ExprArray;"
+            )),
+            "{decls:?}"
+        );
+        assert!(
+            decls.contains(&String::from(
+                "typedef struct AlignPad { unsigned char a; unsigned long long padding[0]; unsigned char b; } AlignPad;"
+            )),
+            "{decls:?}"
+        );
+        assert!(
+            decls.contains(&String::from(
+                "typedef enum ShiftFlags { A = 1 << 3, B } ShiftFlags;"
+            )),
+            "{decls:?}"
+        );
+        assert!(!decls.iter().any(|d| d.contains("BadDisc")), "{decls:?}");
+        assert!(
+            decls.contains(&String::from(
+                "typedef struct Node { void (*cb)(struct Node); } Node;"
+            )),
+            "{decls:?}"
+        );
+        assert!(
+            decls.contains(&String::from(
+                "typedef struct Callbacks { int (*table[2])(int); int (**ptr)(int); } Callbacks;"
+            )),
+            "{decls:?}"
+        );
+        assert!(
+            decls.contains(&String::from(
+                "typedef struct ABuf { unsigned char data[4]; } ABuf;"
+            )),
+            "{decls:?}"
+        );
+        assert!(
+            decls.contains(&String::from(
+                "typedef struct BBuf { unsigned char data[8]; } BBuf;"
+            )),
+            "{decls:?}"
+        );
+        assert!(
+            !decls.iter().any(|d| d.contains("takes_array(")),
+            "{decls:?}"
+        );
+        assert!(
+            decls.contains(&String::from(
+                "extern void takes_array_ok(const unsigned char (*arg)[4]);"
+            )),
+            "{decls:?}"
         );
     }
 }
