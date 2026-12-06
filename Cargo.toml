@@ -12,7 +12,7 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
-syn = { version = "3.0", default-features = false, features = ["full", "parsing"] }
+syn = { version = "3.0", default-features = false, features = ["full", "parsing", "visit-mut"] }
 
 [dev-dependencies]
 cc = "1.1"

@@ -1,6 +1,6 @@
 # rust-genbind
 
-`genbind` parses a Rust crate starting from its root file (following `mod` declarations into submodules) and writes C header declarations for any `#[repr(C)]` types and `#[unsafe(no_mangle)]` / `#[no_mangle]` functions it finds.
+`genbind` parses a Rust crate starting from its root file (following `mod` declarations into submodules) and writes C header declarations for any `#[repr(C)]` types and `#[unsafe(no_mangle)]` / `#[no_mangle]` `extern "C"` functions it finds.
 
 It parses syntax with `syn` rather than running `rustc` or expanding macros, and it intentionally skips `#include` and `#ifndef` preprocessor lines. That keeps the output simple enough to pass straight to LuaJIT's `ffi.cdef` while still working in regular C and SWIG projects.
 
@@ -78,10 +78,12 @@ extern void print_cstr(const char* msg);
 
 Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including integer discriminants), it handles:
 
-- `#[unsafe(no_mangle)]` and `#[no_mangle]` functions (`extern "C"`, `extern "C-unwind"`, `unsafe`, and variadic `...` args)
+- `#[unsafe(no_mangle)]` and `#[no_mangle]` functions with a C-callable ABI (`extern "C"`, `extern "system"`, their `-unwind` variants, `unsafe`, and variadic `...` args). A `#[no_mangle] pub fn` without `extern "C"` uses the Rust ABI, so it's skipped with a warning.
 - Nested inline `mod foo { ... }` blocks, external `mod foo;` files, and `#[path = "..."]` attributes (anything under `#[cfg(test)]` is ignored)
 - Opaque structs (unit structs or structs containing only `PhantomData` / `[T; 0]` become `typedef struct Foo Foo;`) and self-referential or cyclic pointers (`struct Foo*`)
-- Non-generic `type` aliases and integer `const` values used in `[T; N]` array sizes
+- Non-generic `type` aliases and integer `const` values used in `[T; N]` array sizes and enum discriminants, including ones brought in with `use`, `crate::`, `super::`, or `self::` paths
+- Zero-length arrays with alignment above 1 byte (`[u64; 0]`) are dropped, and their alignment is applied to the next field with `__attribute__((aligned(N)))`, the same GCC/Clang attribute used for `packed`/`align`
+- Pointers to crate types without `#[repr(C)]` (`*mut Engine`, `Box<Engine>`) become opaque `typedef struct Engine Engine;` + `Engine*`. A `#[repr(C)]` type that can't be emitted (generic, tuple struct, enum with fields, or a field that can't be emitted) is declared opaque the same way, with a warning
 
 ## Type mapping
 
@@ -91,6 +93,7 @@ Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including int
 | --- | --- |
 | `()` / `!` | `void` |
 | `bool` | `bool` |
+| `char` | `uint32_t` (Rust `char` is a 32-bit Unicode scalar value) |
 | `c_void` | `void` |
 | `c_char`, `c_schar` | `char` |
 | `c_uchar`, `u8` | `unsigned char` |
@@ -110,15 +113,17 @@ Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including int
 | `Option<Box<T>>` / `Option<NonNull<T>>` / `Option<&T>` | `T*` / `const T*` |
 | `[T; N]` | `T name[N]` |
 | `extern "C" fn(A) -> R` (or `Option<...>`) | `R (*name)(A)` |
+| `extern "C" fn()` / no parameters | `R (*name)(void)` / `R f(void)` |
+| pointer to an unknown type | `void*` |
 
 ## Caveats
 
 A few things to keep in mind since `genbind` only walks syntax:
 
 - `#[cfg(...)]` attributes other than `#[cfg(test)]` aren't evaluated.
-- Generics, enums with fields, and non-opaque tuple structs don't have a direct C equivalent, so they're skipped with a warning on `stderr`. Unrecognized types fall back to `void*`.
+- Generics, enums with fields, and non-opaque tuple structs don't have a direct C equivalent, so they're skipped with a warning on `stderr`. Unrecognized types fall back to `void*` (pointers to unrecognized types are `void*` too, never `void**`).
 - `libc::int8_t` through `uint64_t` map to `char`/`short`/`int`/`long` for backwards compatibility with older tests (`long` is 32-bit on Windows), so stick to `i8`..`u64` or `c_*` types in new code.
-- Because the generated `.h` file omits `#include` lines, C code compiled in pre-C23 mode needs `<stdbool.h>` for `bool` and `<stddef.h>` for `size_t` / `ptrdiff_t`.
+- Because the generated `.h` file omits `#include` lines, C code compiled in pre-C23 mode needs `<stdbool.h>` for `bool`, `<stddef.h>` for `size_t` / `ptrdiff_t`, and `<stdint.h>` for `uint32_t` (Rust `char`) and `intptr_t` / `uintptr_t`.
 
 ## Examples and tests
 

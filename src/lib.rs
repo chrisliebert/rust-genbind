@@ -54,10 +54,16 @@
 //! ```
 //!
 //! If your C code isn't using C23 and your API uses `bool` or `usize`/`isize`,
-//! include `<stdbool.h>` and `<stddef.h>` before the generated header.
+//! include `<stdbool.h>` and `<stddef.h>` before the generated header. Rust
+//! `char` maps to `uint32_t`, which needs `<stdint.h>`.
+//!
+//! Only functions with a C-callable ABI (`extern "C"`, `extern "system"`, and
+//! their `-unwind` variants) are emitted; a Rust-ABI `#[no_mangle] pub fn` is
+//! skipped with a warning.
 
 #![warn(missing_docs)]
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -65,13 +71,15 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use syn::punctuated::Punctuated;
+use syn::visit_mut::VisitMut;
 use syn::{
     Attribute, BinOp, Expr, Fields, FnArg, GenericArgument, Ident, Item, ItemEnum, ItemFn, ItemMod,
-    ItemStruct, ItemUnion, Lit, Meta, Pat, PathArguments, PointerMutability, ReturnType, Token,
-    Type, TypeArray, TypeFnPtr, UnOp,
+    ItemStruct, ItemUnion, Lit, Meta, Pat, PathArguments, PathSegment, PointerMutability,
+    ReturnType, Token, Type, TypeArray, TypeFnPtr, UnOp, UseTree,
 };
 
 const MAX_TYPE_ALIAS_DEPTH: usize = 32;
+const MAX_USE_RESOLUTION_DEPTH: usize = 16;
 
 /// Errors returned while reading, parsing, or writing C declarations.
 #[derive(Debug)]
@@ -152,15 +160,48 @@ struct TypeContext<'a> {
     module: &'a str,
     /// Name of the `#[repr(C)]` type currently being formatted, if any.
     current_name: Option<&'a str>,
+    /// Skipped `#[repr(C)]` types emitted as opaque forward declarations.
+    opaque_types: &'a HashSet<String>,
+    /// Crate-defined types without `#[repr(C)]`; usable only behind a pointer.
+    local_types: &'a HashSet<String>,
+    /// Local types referenced behind a pointer (need a forward declaration).
+    used_local_opaque: &'a RefCell<Vec<String>>,
+}
+
+/// Candidate `(module, name)` keys for a path. Paths are normalized to
+/// `crate::module::Name` by [`PathRewriter`] before lookup; a bare identifier
+/// that could not be resolved is tried in the current module, then the crate root.
+fn scoped_keys(path: &syn::Path, module: &str) -> Vec<(String, String)> {
+    if path.leading_colon.is_some() || path.segments.iter().any(|s| !s.arguments.is_none()) {
+        return Vec::new();
+    }
+    let segs: Vec<String> = path
+        .segments
+        .iter()
+        .map(|s| clean_ident(&s.ident))
+        .collect();
+    match segs.as_slice() {
+        [name] if module.is_empty() => vec![(String::new(), name.clone())],
+        [name] => vec![
+            (module.to_string(), name.clone()),
+            (String::new(), name.clone()),
+        ],
+        [first, middle @ .., name] if first == "crate" => vec![(middle.join("::"), name.clone())],
+        _ => Vec::new(),
+    }
 }
 
 impl<'a> TypeContext<'a> {
-    fn lookup_alias(&self, name: &str) -> Option<&'a Type> {
-        self.type_aliases.get(self.module)?.get(name).copied()
+    fn lookup_alias_path(&self, path: &syn::Path) -> Option<&'a Type> {
+        scoped_keys(path, self.module)
+            .into_iter()
+            .find_map(|(m, n)| self.type_aliases.get(&m)?.get(&n).copied())
     }
 
-    fn lookup_const(&self, name: &str) -> Option<&'a Expr> {
-        self.const_exprs.get(self.module)?.get(name).copied()
+    fn lookup_const_path(&self, path: &syn::Path) -> Option<&'a Expr> {
+        scoped_keys(path, self.module)
+            .into_iter()
+            .find_map(|(m, n)| self.const_exprs.get(&m)?.get(&n).copied())
     }
 }
 
@@ -174,7 +215,7 @@ struct ReprInfo {
 impl ReprInfo {
     /// Compiler attributes that preserve packing/alignment, or `None` if the
     /// layout cannot be represented in portable generated C.
-    fn attribute(&self) -> Option<String> {
+    fn attribute(&self, extra_align: &[AlignReq]) -> Option<String> {
         if self.int_ty.is_some() {
             return None;
         }
@@ -184,8 +225,14 @@ impl ReprInfo {
             Some(_) => return None,
             None => {}
         }
-        if let Some(n) = self.align {
-            parts.push(format!("aligned({n})"));
+        let mut reqs: Vec<AlignReq> = self
+            .align
+            .map(|n| AlignReq::Bytes(n as usize))
+            .into_iter()
+            .collect();
+        reqs.extend_from_slice(extra_align);
+        if !reqs.is_empty() {
+            parts.push(align_attr_args(&reqs));
         }
         if parts.is_empty() {
             Some(String::new())
@@ -193,6 +240,46 @@ impl ReprInfo {
             Some(format!("__attribute__(({}))", parts.join(", ")))
         }
     }
+}
+
+/// An alignment requirement imposed by a zero-length array field.
+#[derive(Clone)]
+enum AlignReq {
+    Bytes(usize),
+    /// Alignment of a named C type whose alignment genbind can't compute.
+    AlignOf(String),
+}
+
+/// A single `aligned(...)` whose argument is the largest requirement.
+///
+/// GCC, Clang, and LuaJIT disagree on which of several `aligned` attributes
+/// wins (it isn't always the largest), so requirements are folded into one
+/// constant expression, e.g. `aligned(16 > __alignof__(T) ? 16 : __alignof__(T))`.
+fn align_attr_args(reqs: &[AlignReq]) -> String {
+    let max_bytes = reqs
+        .iter()
+        .filter_map(|r| match r {
+            AlignReq::Bytes(n) => Some(*n),
+            AlignReq::AlignOf(_) => None,
+        })
+        .max();
+    let mut terms: Vec<String> = max_bytes.map(|n| n.to_string()).into_iter().collect();
+    for r in reqs {
+        if let AlignReq::AlignOf(ty) = r {
+            let term = format!("__alignof__({ty})");
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+    }
+    let mut expr = terms.first().cloned().unwrap_or_else(|| "1".to_string());
+    for term in terms.iter().skip(1) {
+        expr = format!("({expr} > {term} ? {expr} : {term})");
+    }
+    if expr.starts_with('(') && expr.ends_with(')') {
+        expr = expr[1..expr.len() - 1].to_string();
+    }
+    format!("aligned({expr})")
 }
 
 struct CollectedItem {
@@ -293,6 +380,22 @@ fn has_no_mangle_attr(attrs: &[Attribute]) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` if the function uses an ABI that C can call: `extern "C"`,
+/// `extern "system"` (and their `-unwind` variants), or a bare `extern fn`,
+/// which defaults to `"C"`.
+fn has_c_compatible_abi(item: &ItemFn) -> bool {
+    match &item.sig.abi {
+        None => false,
+        Some(abi) => match &abi.name {
+            None => true,
+            Some(name) => matches!(
+                name.value().as_str(),
+                "C" | "system" | "C-unwind" | "system-unwind"
+            ),
+        },
+    }
 }
 
 fn has_repr_c_attr(attrs: &[Attribute]) -> bool {
@@ -498,7 +601,8 @@ fn collect_items(
             | Item::Enum(_)
             | Item::Union(_)
             | Item::Type(_)
-            | Item::Const(_) => {
+            | Item::Const(_)
+            | Item::Use(_) => {
                 out_items.push(CollectedItem {
                     module: module.to_string(),
                     item,
@@ -580,9 +684,8 @@ fn primitive_align(path: &syn::Path) -> Option<usize> {
         std::mem::align_of::<std::os::raw::c_long>()
     };
     Some(match last.as_str() {
-        "bool" | "c_char" | "char" | "c_schar" | "c_uchar" | "i8" | "u8" | "int8_t" | "uint8_t" => {
-            1
-        }
+        "bool" | "c_char" | "c_schar" | "c_uchar" | "i8" | "u8" | "int8_t" | "uint8_t" => 1,
+        "char" => 4,
         "c_short" | "short" | "c_ushort" | "i16" | "u16" | "int16_t" | "uint16_t" => 2,
         "c_int" | "int" | "c_uint" | "i32" | "u32" | "f32" | "c_float" | "float" | "int32_t"
         | "uint32_t" => 4,
@@ -612,10 +715,8 @@ fn type_align(ty: &Type, ctx: &TypeContext<'_>, depth: usize) -> Option<usize> {
             if is_pointer_wrapper_path(&tp.path) {
                 return Some(std::mem::align_of::<*const ()>());
             }
-            if let Some(ident) = tp.path.get_ident() {
-                if let Some(aliased) = ctx.lookup_alias(&clean_ident(ident)) {
-                    return type_align(aliased, ctx, depth + 1);
-                }
+            if let Some(aliased) = ctx.lookup_alias_path(&tp.path) {
+                return type_align(aliased, ctx, depth + 1);
             }
             primitive_align(&tp.path)
         }
@@ -629,23 +730,61 @@ fn is_zst_field_type(ty: &Type, ctx: &TypeContext<'_>, depth: usize) -> bool {
     }
     match unwrap_type_wrappers(ty) {
         Type::Tuple(t) => t.elems.is_empty(),
-        Type::Array(arr) => {
-            format_c_int_expr(&arr.len, ctx, 0).as_deref() == Some("0")
-                && type_align(&arr.elem, ctx, depth + 1) == Some(1)
-        }
+        // Zero-length arrays occupy no storage; any alignment they impose is
+        // applied to the following field (see `zero_len_array_align`).
+        Type::Array(_) => zero_sized_array_elem(ty, ctx).is_some(),
         Type::Path(tp) if tp.qself.is_none() => {
             if is_phantom_data_path(&tp.path) {
                 return true;
             }
-            if let Some(ident) = tp.path.get_ident() {
-                if let Some(aliased) = ctx.lookup_alias(&clean_ident(ident)) {
-                    return is_zst_field_type(aliased, ctx, depth + 1);
-                }
+            if let Some(aliased) = ctx.lookup_alias_path(&tp.path) {
+                return is_zst_field_type(aliased, ctx, depth + 1);
             }
             false
         }
         _ => false,
     }
+}
+
+enum ZeroLenAlign {
+    /// Element alignment is 1 byte; the field can simply be dropped.
+    None,
+    Req(AlignReq),
+    /// The element type can't be emitted, so its alignment is unknown.
+    Unsupported,
+}
+
+/// For a zero-length array field `[T; 0]`, the alignment it imposes on the
+/// following field. Returns `None` if `ty` is not a zero-length array.
+fn zero_len_array_align(ty: &Type, ctx: &TypeContext<'_>) -> Option<ZeroLenAlign> {
+    let elem = zero_sized_array_elem(ty, ctx)?;
+    Some(match type_align(elem, ctx, 0) {
+        Some(1) => ZeroLenAlign::None,
+        Some(n) => ZeroLenAlign::Req(AlignReq::Bytes(n)),
+        None => match type_to_c(elem, ctx, false, false) {
+            Some(c) => ZeroLenAlign::Req(AlignReq::AlignOf(c)),
+            None => ZeroLenAlign::Unsupported,
+        },
+    })
+}
+
+/// For an array type with any zero-length dimension (`[T; 0]`, `[[T; 0]; 4]`),
+/// returns its innermost element type.
+fn zero_sized_array_elem<'a>(ty: &'a Type, ctx: &'a TypeContext<'a>) -> Option<&'a Type> {
+    let mut current = resolve_type(ty, ctx);
+    let mut has_zero_dim = false;
+    let mut depth = 0;
+    while let Type::Array(arr) = current {
+        if depth >= MAX_TYPE_ALIAS_DEPTH {
+            return None;
+        }
+        if format_c_int_expr(&arr.len, ctx, 0).as_deref() == Some("0") {
+            has_zero_dim = true;
+        }
+        current = resolve_type(&arr.elem, ctx);
+        depth += 1;
+    }
+    (depth > 0 && has_zero_dim).then_some(current)
 }
 
 fn is_option_path(path: &syn::Path) -> bool {
@@ -671,10 +810,8 @@ fn is_nullable_ffi_inner(ty: &Type, ctx: &TypeContext<'_>, depth: usize) -> bool
             if is_pointer_wrapper_path(&tp.path) {
                 return true;
             }
-            if let Some(ident) = tp.path.get_ident() {
-                if let Some(aliased) = ctx.lookup_alias(&clean_ident(ident)) {
-                    return is_nullable_ffi_inner(aliased, ctx, depth + 1);
-                }
+            if let Some(aliased) = ctx.lookup_alias_path(&tp.path) {
+                return is_nullable_ffi_inner(aliased, ctx, depth + 1);
             }
             false
         }
@@ -698,13 +835,14 @@ fn resolve_type<'a>(mut ty: &'a Type, ctx: &'a TypeContext<'a>) -> &'a Type {
                 }
             }
             if tp.qself.is_none() {
-                if let Some(ident) = tp.path.get_ident() {
-                    let name = clean_ident(ident);
-                    if !ctx.known_types.contains_key(&name) && visited.insert(name.clone()) {
-                        if let Some(aliased) = ctx.lookup_alias(&name) {
-                            ty = aliased;
-                            continue;
-                        }
+                let is_known_type = tp
+                    .path
+                    .get_ident()
+                    .is_some_and(|ident| ctx.known_types.contains_key(&clean_ident(ident)));
+                if !is_known_type && visited.insert(path_to_string(&tp.path)) {
+                    if let Some(aliased) = ctx.lookup_alias_path(&tp.path) {
+                        ty = aliased;
+                        continue;
                     }
                 }
             }
@@ -739,7 +877,9 @@ fn map_known_scalar_type(path: &syn::Path) -> Option<&'static str> {
     let mapped = match last.as_str() {
         // Standard C FFI types (`libc`, `std::ffi`, `core::ffi`, `std::os::raw`)
         "c_void" | "void" => "void",
-        "c_char" | "char" => "char",
+        "c_char" => "char",
+        // Rust `char` is a 32-bit Unicode scalar value, not a C `char`.
+        "char" => "uint32_t",
         "c_schar" => "char",
         "c_uchar" => "unsigned char",
         "c_short" | "short" => "short",
@@ -809,6 +949,9 @@ fn named_type_to_c(
     let defined = ctx.defined_types.contains(ident);
     if !defined {
         if in_pointer || in_fn_ptr {
+            if ctx.opaque_types.contains(ident) {
+                return Some(ident.to_string());
+            }
             if let Some(kw) = kind.c_keyword() {
                 return Some(format!("{kw} {ident}"));
             }
@@ -820,6 +963,26 @@ fn named_type_to_c(
         }
     }
     Some(ident.to_string())
+}
+
+/// A crate-defined type without `#[repr(C)]` behind a pointer becomes an
+/// opaque C struct (`typedef struct Engine Engine;` + `Engine*`).
+fn local_opaque_name(path: &syn::Path, ctx: &TypeContext<'_>) -> Option<String> {
+    let first = clean_ident(&path.segments.first()?.ident);
+    let local_path =
+        path.segments.len() == 1 || matches!(first.as_str(), "crate" | "self" | "super");
+    if path.leading_colon.is_some() || !local_path {
+        return None;
+    }
+    let name = clean_ident(&path.segments.last()?.ident);
+    if !ctx.local_types.contains(&name) {
+        return None;
+    }
+    let mut used = ctx.used_local_opaque.borrow_mut();
+    if !used.contains(&name) {
+        used.push(name.clone());
+    }
+    Some(name)
 }
 
 fn type_to_c(
@@ -869,11 +1032,25 @@ fn type_to_c(
                 return Some(c_name.to_string());
             }
 
-            let raw = path_to_string(&tp.path);
+            // Paths are normalized to `crate::...`; show root items by their plain name.
+            let full = path_to_string(&tp.path);
+            let raw = full.strip_prefix("crate::").unwrap_or(&full);
+            if in_pointer {
+                if let Some(name) = local_opaque_name(&tp.path, ctx) {
+                    return Some(name);
+                }
+                // The pointer itself is the `*`; never emit `void**` for `*mut Unknown`.
+                eprintln!("Could not find C equivalent for {raw} behind a pointer, using void*");
+                return Some("void".to_string());
+            }
             eprintln!("Could not find C equivalent for {raw}, using void*");
             Some("void*".to_string())
         }
         Type::FnPtr(fn_ptr) => format_fn_ptr(fn_ptr, None, ctx),
+        _ if in_pointer => {
+            eprintln!("Unsupported Rust pointee type in FFI signature, using void*");
+            Some("void".to_string())
+        }
         _ => {
             eprintln!("Unsupported Rust type in FFI signature, using void*");
             Some("void*".to_string())
@@ -896,8 +1073,7 @@ fn format_c_int_expr(expr: &Expr, ctx: &TypeContext<'_>, depth: usize) -> Option
             _ => None,
         },
         Expr::Path(expr_path) if expr_path.qself.is_none() => {
-            let ident = expr_path.path.get_ident().map(clean_ident)?;
-            if let Some(const_expr) = ctx.lookup_const(&ident) {
+            if let Some(const_expr) = ctx.lookup_const_path(&expr_path.path) {
                 let expanded = format_c_int_expr(const_expr, ctx, depth + 1)?;
                 if is_simple_c_int_token(&expanded) {
                     Some(expanded)
@@ -905,7 +1081,9 @@ fn format_c_int_expr(expr: &Expr, ctx: &TypeContext<'_>, depth: usize) -> Option
                     Some(format!("({expanded})"))
                 }
             } else {
-                Some(ident)
+                // An unresolved bare identifier is passed through (it may be a
+                // C macro); unresolved qualified paths are unsupported.
+                expr_path.path.get_ident().map(clean_ident)
             }
         }
         Expr::Paren(paren) => {
@@ -976,6 +1154,10 @@ fn format_fn_ptr_params(fn_ptr: &TypeFnPtr, ctx: &TypeContext<'_>) -> Option<Str
     if fn_ptr.variadic.is_some() {
         parts.push("...".to_string());
     }
+    if parts.is_empty() {
+        // `()` means "unspecified arguments" before C23; `(void)` is a prototype.
+        return Some("void".to_string());
+    }
     Some(parts.join(", "))
 }
 
@@ -1000,14 +1182,28 @@ fn format_fn_ptr(fn_ptr: &TypeFnPtr, name: Option<&str>, ctx: &TypeContext<'_>) 
     Some(format!("{ret} {star_name}({params})"))
 }
 
+fn is_ident_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// Accepts ASCII and Unicode identifiers (GCC >= 10 and Clang accept UTF-8
+/// identifiers in C), so non-ASCII Rust names are passed through unchanged.
 fn is_c_ident(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
-        Some(c) if c == '_' || c.is_ascii_alphabetic() => {
-            chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-        }
+        Some(c) if c == '_' || c.is_alphabetic() => chars.all(is_ident_char),
         _ => false,
     }
+}
+
+/// Byte index just past the last non-identifier character of `s`, or 0.
+/// Always lands on a UTF-8 char boundary.
+fn trailing_ident_start(s: &str) -> usize {
+    s.char_indices()
+        .rev()
+        .find(|&(_, c)| !is_ident_char(c))
+        .map(|(j, c)| j + c.len_utf8())
+        .unwrap_or(0)
 }
 
 fn format_c_decl(
@@ -1119,19 +1315,13 @@ fn split_trailing_name(decl: &str) -> Option<(&str, &str)> {
         }
         let open = open?;
         let prefix = &decl[..open];
-        let ident_start = prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map(|j| j + 1)
-            .unwrap_or(0);
+        let ident_start = trailing_ident_start(prefix);
         if ident_start < prefix.len() && is_c_ident(&prefix[ident_start..]) {
             return Some((decl[..ident_start].trim(), &decl[ident_start..]));
         }
         return None;
     }
-    let ident_start = decl
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(|j| j + 1)
-        .unwrap_or(0);
+    let ident_start = trailing_ident_start(decl);
     if ident_start < decl.len() && is_c_ident(&decl[ident_start..]) {
         Some((decl[..ident_start].trim(), &decl[ident_start..]))
     } else {
@@ -1295,10 +1485,8 @@ fn collect_type_deps(
                     }
                     return;
                 }
-                if tp.path.get_ident().is_some() {
-                    if let Some(aliased) = ctx.lookup_alias(&ident) {
-                        collect_type_deps(aliased, ctx, in_pointer, deps, depth + 1);
-                    }
+                if let Some(aliased) = ctx.lookup_alias_path(&tp.path) {
+                    collect_type_deps(aliased, ctx, in_pointer, deps, depth + 1);
                 }
             }
         }
@@ -1333,7 +1521,9 @@ impl ReprCItem<'_> {
             ReprCItem::Struct(it) => {
                 if let Fields::Named(fields) = &it.fields {
                     for field in &fields.named {
-                        if !is_zst_field_type(&field.ty, ctx, 0) {
+                        if !is_zst_field_type(&field.ty, ctx, 0)
+                            || zero_len_array_align(&field.ty, ctx).is_some()
+                        {
                             collect_type_deps(&field.ty, ctx, false, &mut deps, 0);
                         }
                     }
@@ -1341,7 +1531,9 @@ impl ReprCItem<'_> {
             }
             ReprCItem::Union(it) => {
                 for field in &it.fields.named {
-                    if !is_zst_field_type(&field.ty, ctx, 0) {
+                    if !is_zst_field_type(&field.ty, ctx, 0)
+                        || zero_len_array_align(&field.ty, ctx).is_some()
+                    {
                         collect_type_deps(&field.ty, ctx, false, &mut deps, 0);
                     }
                 }
@@ -1367,6 +1559,8 @@ fn order_repr_c_items<'a>(
     }
 
     let defined_types = HashSet::new();
+    let no_types = HashSet::new();
+    let no_used = RefCell::new(Vec::new());
     let mut hard_in_degree = vec![0usize; n];
     let mut hard_dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut soft_deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
@@ -1379,6 +1573,9 @@ fn order_repr_c_items<'a>(
             const_exprs,
             module: &item.module,
             current_name: None,
+            opaque_types: &no_types,
+            local_types: &no_types,
+            used_local_opaque: &no_used,
         };
         let deps = item.item.deps(&ctx);
         let mut seen_hard = HashSet::new();
@@ -1449,9 +1646,14 @@ fn order_repr_c_items<'a>(
         .collect()
 }
 
-fn format_layout_prefix(kind: &str, typename: &str, attrs: &[Attribute]) -> Option<String> {
+fn format_layout_prefix(
+    kind: &str,
+    typename: &str,
+    attrs: &[Attribute],
+    extra_align: &[AlignReq],
+) -> Option<String> {
     let info = parse_repr_c_info(attrs).unwrap_or_default();
-    match info.attribute() {
+    match info.attribute(extra_align) {
         Some(attr) if attr.is_empty() => Some(format!("{kind} {typename}")),
         Some(attr) => Some(format!("{kind} {attr} {typename}")),
         None => {
@@ -1473,7 +1675,7 @@ fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<Str
     }
 
     let typename = clean_ident(&item.ident);
-    let prefix = format_layout_prefix("enum", &typename, &item.attrs)?;
+    let prefix = format_layout_prefix("enum", &typename, &item.attrs, &[])?;
     if item.variants.is_empty() {
         eprintln!("Skipping uninhabited #[repr(C)] enum `{typename}`: C enums cannot be empty");
         return None;
@@ -1518,7 +1720,7 @@ fn format_struct_declaration(item: &ItemStruct, ctx: &TypeContext<'_>) -> Option
     }
 
     let typename = clean_ident(&item.ident);
-    let prefix = format_layout_prefix("struct", &typename, &item.attrs)?;
+    let prefix = format_layout_prefix("struct", &typename, &item.attrs, &[])?;
     match &item.fields {
         Fields::Unit => Some(format!("typedef {prefix} {typename};")),
         Fields::Unnamed(fields) => {
@@ -1536,27 +1738,18 @@ fn format_struct_declaration(item: &ItemStruct, ctx: &TypeContext<'_>) -> Option
             }
         }
         Fields::Named(fields) => {
-            let non_zst_fields: Vec<_> = fields
-                .named
-                .iter()
-                .filter(|f| !is_zst_field_type(&f.ty, ctx, 0))
-                .collect();
-
-            if non_zst_fields.is_empty() {
+            let packed = parse_repr_c_info(&item.attrs).is_some_and(|i| i.packed.is_some());
+            let (body, trailing_align) =
+                format_fields(&fields.named, &typename, "struct", packed, true, ctx)?;
+            if body.is_empty() {
                 return Some(format!("typedef {prefix} {typename};"));
             }
-
-            let mut decl = format!("typedef {prefix} {{ ");
-            for field in non_zst_fields {
-                if let Some(ident) = &field.ident {
-                    let field_name = clean_ident(ident);
-                    let field_decl = format_c_decl(&field.ty, Some(&field_name), ctx, false)?;
-                    decl.push_str(&field_decl);
-                    decl.push_str("; ");
-                }
-            }
-            decl.push_str(&format!("}} {typename};"));
-            Some(decl)
+            let prefix = if trailing_align.is_empty() {
+                prefix
+            } else {
+                format_layout_prefix("struct", &typename, &item.attrs, &trailing_align)?
+            };
+            Some(format!("typedef {prefix} {{ {body}}} {typename};"))
         }
     }
 }
@@ -1571,29 +1764,72 @@ fn format_union_declaration(item: &ItemUnion, ctx: &TypeContext<'_>) -> Option<S
     }
 
     let typename = clean_ident(&item.ident);
-    let prefix = format_layout_prefix("union", &typename, &item.attrs)?;
-    let non_zst_fields: Vec<_> = item
-        .fields
-        .named
-        .iter()
-        .filter(|f| !is_zst_field_type(&f.ty, ctx, 0))
-        .collect();
-    if non_zst_fields.is_empty() {
+    let prefix = format_layout_prefix("union", &typename, &item.attrs, &[])?;
+    let packed = parse_repr_c_info(&item.attrs).is_some_and(|i| i.packed.is_some());
+    // In a union every member starts at offset 0, so a zero-length array only
+    // raises the union's alignment.
+    let (body, align) = format_fields(&item.fields.named, &typename, "union", packed, false, ctx)?;
+    if body.is_empty() {
         eprintln!("Skipping empty #[repr(C)] union `{typename}`: C unions require members");
         return None;
     }
+    let prefix = if align.is_empty() {
+        prefix
+    } else {
+        format_layout_prefix("union", &typename, &item.attrs, &align)?
+    };
+    Some(format!("typedef {prefix} {{ {body}}} {typename};"))
+}
 
-    let mut decl = format!("typedef {prefix} {{ ");
-    for field in non_zst_fields {
-        if let Some(ident) = &field.ident {
-            let field_name = clean_ident(ident);
-            let field_decl = format_c_decl(&field.ty, Some(&field_name), ctx, false)?;
-            decl.push_str(&field_decl);
-            decl.push_str("; ");
+/// Formats named fields as `type name; ...`. Zero-length arrays are dropped;
+/// for structs (`sequential`), the alignment they impose is attached to the next
+/// field as `__attribute__((aligned(N)))`. Alignment still pending after the last
+/// field (or every requirement, for unions) is returned for the type itself.
+/// Returns `None`, with a warning, if a field can't be emitted.
+fn format_fields(
+    fields: &Punctuated<syn::Field, Token![,]>,
+    typename: &str,
+    kind: &str,
+    packed: bool,
+    sequential: bool,
+    ctx: &TypeContext<'_>,
+) -> Option<(String, Vec<AlignReq>)> {
+    let mut body = String::new();
+    let mut pending: Vec<AlignReq> = Vec::new();
+    for field in fields {
+        let field_name = field.ident.as_ref().map(clean_ident).unwrap_or_default();
+        if let Some(zla) = zero_len_array_align(&field.ty, ctx) {
+            // `repr(packed)` caps every field's alignment at 1.
+            match zla {
+                _ if packed => {}
+                ZeroLenAlign::None => {}
+                ZeroLenAlign::Req(req) => pending.push(req),
+                ZeroLenAlign::Unsupported => {
+                    eprintln!(
+                        "Skipping #[repr(C)] {kind} `{typename}`: zero-length array field `{field_name}` has an element type that was not emitted"
+                    );
+                    return None;
+                }
+            }
+            continue;
         }
+        if is_zst_field_type(&field.ty, ctx, 0) {
+            continue;
+        }
+        let Some(mut field_decl) = format_c_decl(&field.ty, Some(&field_name), ctx, false) else {
+            eprintln!(
+                "Skipping #[repr(C)] {kind} `{typename}`: field `{field_name}` uses an unsupported or unemitted type"
+            );
+            return None;
+        };
+        if sequential && !pending.is_empty() {
+            field_decl.push_str(&format!(" __attribute__(({}))", align_attr_args(&pending)));
+            pending.clear();
+        }
+        body.push_str(&field_decl);
+        body.push_str("; ");
     }
-    decl.push_str(&format!("}} {typename};"));
-    Some(decl)
+    Some((body, pending))
 }
 
 fn is_array_type(ty: &Type, ctx: &TypeContext<'_>) -> bool {
@@ -1637,7 +1873,11 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
         params.push("...".to_string());
     }
 
-    let params_str = params.join(", ");
+    let params_str = if params.is_empty() {
+        "void".to_string()
+    } else {
+        params.join(", ")
+    };
     let fn_declarator = format!("{fn_name}({params_str})");
 
     if let ReturnType::Type(_, ret_ty) = &item.sig.output {
@@ -1651,6 +1891,323 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
     }
 
     Some(format!("extern void {fn_declarator};"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Namespace {
+    /// Type aliases (`type X = ...;`).
+    Type,
+    /// Constants (`const X: T = ...;`).
+    Value,
+}
+
+/// Names visible in one module, used to resolve `use` imports and
+/// `super::`/`crate::`/`self::` paths to the module that defines an item.
+#[derive(Default)]
+struct ModuleScope {
+    aliases: HashSet<String>,
+    consts: HashSet<String>,
+    /// Structs, enums, and unions; these shadow type aliases of the same name.
+    other_types: HashSet<String>,
+    /// `use a::b::Item as Local;` → `(Local, [a, b, Item])`.
+    imports: Vec<(String, Vec<String>)>,
+    /// `use a::b::*;` → `[a, b]`.
+    globs: Vec<Vec<String>>,
+}
+
+struct Resolver {
+    scopes: HashMap<String, ModuleScope>,
+    modules: HashSet<String>,
+}
+
+fn parent_module(module: &str) -> Option<String> {
+    if module.is_empty() {
+        None
+    } else {
+        Some(
+            module
+                .rsplit_once("::")
+                .map_or_else(String::new, |(p, _)| p.to_string()),
+        )
+    }
+}
+
+fn join_module(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}::{name}")
+    }
+}
+
+fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, scope: &mut ModuleScope) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(clean_ident(&p.ident));
+            flatten_use_tree(&p.tree, prefix, scope);
+            prefix.pop();
+        }
+        UseTree::Name(n) => {
+            let name = clean_ident(&n.ident);
+            if name == "self" {
+                if let Some(last) = prefix.last() {
+                    scope.imports.push((last.clone(), prefix.clone()));
+                }
+            } else {
+                let mut target = prefix.clone();
+                target.push(name.clone());
+                scope.imports.push((name, target));
+            }
+        }
+        UseTree::Rename(r) => {
+            let local = clean_ident(&r.rename);
+            if local == "_" {
+                return;
+            }
+            let name = clean_ident(&r.ident);
+            let mut target = prefix.clone();
+            if name != "self" {
+                target.push(name);
+            }
+            scope.imports.push((local, target));
+        }
+        UseTree::Glob(_) => scope.globs.push(prefix.clone()),
+        UseTree::Group(g) => {
+            for item in &g.items {
+                flatten_use_tree(item, prefix, scope);
+            }
+        }
+    }
+}
+
+impl Resolver {
+    fn new(items: &[CollectedItem]) -> Self {
+        let mut scopes: HashMap<String, ModuleScope> = HashMap::new();
+        let mut modules = HashSet::new();
+        modules.insert(String::new());
+        for collected in items {
+            let mut m = Some(collected.module.clone());
+            while let Some(cur) = m {
+                m = parent_module(&cur);
+                modules.insert(cur);
+            }
+            let scope = scopes.entry(collected.module.clone()).or_default();
+            match &collected.item {
+                Item::Type(it) => {
+                    scope.aliases.insert(clean_ident(&it.ident));
+                }
+                Item::Const(it) => {
+                    scope.consts.insert(clean_ident(&it.ident));
+                }
+                Item::Struct(it) => {
+                    scope.other_types.insert(clean_ident(&it.ident));
+                }
+                Item::Enum(it) => {
+                    scope.other_types.insert(clean_ident(&it.ident));
+                }
+                Item::Union(it) => {
+                    scope.other_types.insert(clean_ident(&it.ident));
+                }
+                // `use ::ext::...` always names an external crate.
+                Item::Use(it) if it.leading_colon.is_none() => {
+                    flatten_use_tree(&it.tree, &mut Vec::new(), scope);
+                }
+                _ => {}
+            }
+        }
+        Self { scopes, modules }
+    }
+
+    fn import_target(&self, module: &str, name: &str) -> Option<&Vec<String>> {
+        self.scopes
+            .get(module)?
+            .imports
+            .iter()
+            .find(|(local, _)| local == name)
+            .map(|(_, target)| target)
+    }
+
+    /// Resolves a module path (as written in `from`) to an absolute module path.
+    fn resolve_module(&self, from: &str, segs: &[String], depth: usize) -> Option<String> {
+        if depth > MAX_USE_RESOLUTION_DEPTH {
+            return None;
+        }
+        let Some((first, rest)) = segs.split_first() else {
+            return Some(from.to_string());
+        };
+        let mut cur = match first.as_str() {
+            "crate" => String::new(),
+            "self" => from.to_string(),
+            "super" => parent_module(from)?,
+            name => {
+                let child = join_module(from, name);
+                if self.modules.contains(&child) {
+                    child
+                } else if let Some(target) = self.import_target(from, name) {
+                    self.resolve_module(from, target, depth + 1)?
+                } else if self.modules.contains(name) {
+                    name.to_string()
+                } else {
+                    return None;
+                }
+            }
+        };
+        for seg in rest {
+            match seg.as_str() {
+                "super" => cur = parent_module(&cur)?,
+                "self" => {}
+                name => {
+                    let child = join_module(&cur, name);
+                    if self.modules.contains(&child) {
+                        cur = child;
+                    } else {
+                        let target = self.import_target(&cur, name)?;
+                        cur = self.resolve_module(&cur, target, depth + 1)?;
+                    }
+                }
+            }
+        }
+        Some(cur)
+    }
+
+    /// Finds the `(module, name)` that defines `name` as seen from `module`,
+    /// following explicit (possibly renamed) and glob imports, including re-exports.
+    fn lookup(
+        &self,
+        module: &str,
+        name: &str,
+        ns: Namespace,
+        depth: usize,
+    ) -> Option<(String, String)> {
+        if depth > MAX_USE_RESOLUTION_DEPTH {
+            return None;
+        }
+        let scope = self.scopes.get(module)?;
+        let defs = match ns {
+            Namespace::Type => &scope.aliases,
+            Namespace::Value => &scope.consts,
+        };
+        if defs.contains(name) {
+            return Some((module.to_string(), name.to_string()));
+        }
+        if ns == Namespace::Type && scope.other_types.contains(name) {
+            return None;
+        }
+        for (local, target) in &scope.imports {
+            if local != name {
+                continue;
+            }
+            if let Some((last, prefix)) = target.split_last() {
+                if let Some(m) = self.resolve_module(module, prefix, depth + 1) {
+                    if let Some(found) = self.lookup(&m, last, ns, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        for glob in &scope.globs {
+            if let Some(m) = self.resolve_module(module, glob, depth + 1) {
+                if m != module {
+                    if let Some(found) = self.lookup(&m, name, ns, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_path(
+        &self,
+        module: &str,
+        segs: &[String],
+        ns: Namespace,
+    ) -> Option<(String, String)> {
+        let (last, prefix) = segs.split_last()?;
+        if prefix.is_empty() {
+            if let Some(found) = self.lookup(module, last, ns, 0) {
+                return Some(found);
+            }
+            let shadowed = ns == Namespace::Type
+                && self
+                    .scopes
+                    .get(module)
+                    .is_some_and(|s| s.other_types.contains(last));
+            if module.is_empty() || shadowed {
+                return None;
+            }
+            // Fall back to the crate root.
+            return self.lookup("", last, ns, 0);
+        }
+        let m = self.resolve_module(module, prefix, 0)?;
+        self.lookup(&m, last, ns, 0)
+    }
+}
+
+/// Rewrites alias and constant references to absolute `crate::module::Name`
+/// paths so later lookups don't depend on the module they appear in.
+struct PathRewriter<'r> {
+    resolver: &'r Resolver,
+    module: String,
+}
+
+impl PathRewriter<'_> {
+    fn rewrite(&self, path: &mut syn::Path, ns: Namespace) -> bool {
+        if path.leading_colon.is_some() || path.segments.iter().any(|s| !s.arguments.is_none()) {
+            return false;
+        }
+        let segs: Vec<String> = path
+            .segments
+            .iter()
+            .map(|s| clean_ident(&s.ident))
+            .collect();
+        let Some((module, name)) = self.resolver.resolve_path(&self.module, &segs, ns) else {
+            return false;
+        };
+        let Some(last) = path.segments.last() else {
+            return false;
+        };
+        let span = last.ident.span();
+        let mut segments = Punctuated::new();
+        segments.push(PathSegment::from(Ident::new("crate", span)));
+        for part in module.split("::").filter(|s| !s.is_empty()) {
+            segments.push(PathSegment::from(Ident::new(part, span)));
+        }
+        segments.push(PathSegment::from(Ident::new(&name, span)));
+        path.segments = segments;
+        true
+    }
+}
+
+impl VisitMut for PathRewriter<'_> {
+    // Function bodies never affect generated declarations.
+    fn visit_block_mut(&mut self, _block: &mut syn::Block) {}
+
+    fn visit_type_path_mut(&mut self, tp: &mut syn::TypePath) {
+        if tp.qself.is_some() || !self.rewrite(&mut tp.path, Namespace::Type) {
+            syn::visit_mut::visit_type_path_mut(self, tp);
+        }
+    }
+
+    fn visit_expr_path_mut(&mut self, ep: &mut syn::ExprPath) {
+        if ep.qself.is_none() {
+            self.rewrite(&mut ep.path, Namespace::Value);
+        }
+    }
+}
+
+fn normalize_item_paths(items: &mut [CollectedItem]) {
+    let resolver = Resolver::new(items);
+    for collected in items.iter_mut() {
+        if matches!(collected.item, Item::Use(_)) {
+            continue;
+        }
+        let mut rewriter = PathRewriter {
+            resolver: &resolver,
+            module: collected.module.clone(),
+        };
+        rewriter.visit_item_mut(&mut collected.item);
+    }
 }
 
 /// Parses `input_src` and its submodules, returning C declarations for
@@ -1672,7 +2229,7 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
 /// fs::write(&src, "#[unsafe(no_mangle)] pub extern \"C\" fn ping() -> i32 { 1 }").unwrap();
 ///
 /// let decls = genbind::try_get_c_declarations(&src).unwrap();
-/// assert_eq!(decls, vec!["extern int ping();"]);
+/// assert_eq!(decls, vec!["extern int ping(void);"]);
 ///
 /// let _ = fs::remove_dir_all(&dir);
 /// ```
@@ -1680,12 +2237,14 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
     let mut visited = HashSet::new();
     let mut all_items = Vec::new();
     collect_items_from_file(input_src, true, "", &mut visited, &mut all_items)?;
+    normalize_item_paths(&mut all_items);
 
     let mut known_types = HashMap::new();
     let mut type_aliases: HashMap<String, HashMap<String, &Type>> = HashMap::new();
     let mut const_exprs: HashMap<String, HashMap<String, &Expr>> = HashMap::new();
     let mut repr_c_items = Vec::new();
     let mut no_mangle_fns: Vec<(&ItemFn, String)> = Vec::new();
+    let mut local_types: HashSet<String> = HashSet::new();
 
     for collected in &all_items {
         match &collected.item {
@@ -1710,6 +2269,15 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
                     item: ReprCItem::Union(it),
                 });
             }
+            Item::Struct(it) => {
+                local_types.insert(clean_ident(&it.ident));
+            }
+            Item::Enum(it) => {
+                local_types.insert(clean_ident(&it.ident));
+            }
+            Item::Union(it) => {
+                local_types.insert(clean_ident(&it.ident));
+            }
             Item::Type(it) if it.generics.params.is_empty() => {
                 type_aliases
                     .entry(collected.module.clone())
@@ -1723,13 +2291,30 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
                     .insert(clean_ident(&it.ident), it.expr.as_ref());
             }
             Item::Fn(it) if has_no_mangle_attr(&it.attrs) => {
-                no_mangle_fns.push((it, collected.module.clone()));
+                if has_c_compatible_abi(it) {
+                    no_mangle_fns.push((it, collected.module.clone()));
+                } else {
+                    let abi = it
+                        .sig
+                        .abi
+                        .as_ref()
+                        .and_then(|abi| abi.name.as_ref())
+                        .map_or_else(|| "Rust".to_string(), |name| name.value());
+                    eprintln!(
+                        "Skipping #[no_mangle] function `{}`: it uses the \"{abi}\" ABI; declare it `extern \"C\"` to call it from C",
+                        it.sig.ident
+                    );
+                }
             }
             _ => {}
         }
     }
 
+    // A name defined both with and without `#[repr(C)]` is treated as the C type.
+    local_types.retain(|name| !known_types.contains_key(name));
     let mut defined_types = HashSet::new();
+    let mut opaque_types: HashSet<String> = HashSet::new();
+    let used_local_opaque = RefCell::new(Vec::new());
     let mut c_declarations = Vec::new();
 
     for scoped in order_repr_c_items(repr_c_items, &known_types, &type_aliases, &const_exprs) {
@@ -1741,6 +2326,9 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
             const_exprs: &const_exprs,
             module: &scoped.module,
             current_name: Some(&item_name),
+            opaque_types: &opaque_types,
+            local_types: &local_types,
+            used_local_opaque: &used_local_opaque,
         };
         let decl = match scoped.item {
             ReprCItem::Enum(it) => format_enum_declaration(it, &ctx),
@@ -1750,6 +2338,13 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
         if let Some(d) = decl {
             defined_types.insert(item_name);
             c_declarations.push(d);
+        } else if !defined_types.contains(&item_name) && !opaque_types.contains(&item_name) {
+            // Keep pointers to the skipped type valid C by declaring it opaque.
+            eprintln!(
+                "Emitting opaque forward declaration `typedef struct {item_name} {item_name};` for skipped #[repr(C)] type `{item_name}`"
+            );
+            c_declarations.push(format!("typedef struct {item_name} {item_name};"));
+            opaque_types.insert(item_name);
         }
     }
 
@@ -1761,10 +2356,27 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
             const_exprs: &const_exprs,
             module: &module,
             current_name: None,
+            opaque_types: &opaque_types,
+            local_types: &local_types,
+            used_local_opaque: &used_local_opaque,
         };
         if let Some(d) = format_fn_declaration(fn_item, &ctx) {
             c_declarations.push(d);
         }
+    }
+
+    let forward: Vec<String> = used_local_opaque
+        .into_inner()
+        .into_iter()
+        .map(|name| {
+            eprintln!(
+                "Emitting opaque forward declaration for non-#[repr(C)] type `{name}` used behind a pointer"
+            );
+            format!("typedef struct {name} {name};")
+        })
+        .collect();
+    if !forward.is_empty() {
+        c_declarations.splice(0..0, forward);
     }
 
     Ok(c_declarations)
@@ -1802,7 +2414,7 @@ pub fn get_c_declarations(input_src: &Path) -> Vec<String> {
 ///
 /// genbind::try_write_c_header(&src, &header).unwrap();
 /// let content = fs::read_to_string(&header).unwrap();
-/// assert_eq!(content.trim(), "extern void hello();");
+/// assert_eq!(content.trim(), "extern void hello(void);");
 ///
 /// let _ = fs::remove_dir_all(&dir);
 /// ```
@@ -1875,9 +2487,15 @@ mod tests {
         // Since test.rs includes test_module.rs, both will be scanned.
         let declarations: Vec<String> = get_c_declarations(Path::new("src/tests/test.rs"));
         // Ensure code in top-level test.rs file is scanned.
-        assert!(declarations.contains(&String::from("extern void simple();")));
+        assert!(declarations.contains(&String::from("extern void simple(void);")));
         // Make sure only non-mangled functions are reported.
-        assert!(!declarations.contains(&String::from("extern void mangled();")));
+        assert!(!declarations.contains(&String::from("extern void mangled(void);")));
+        // #[no_mangle] Rust-ABI functions can't be called from C.
+        assert!(
+            !declarations
+                .iter()
+                .any(|d| d.contains("rust_abi_no_mangle"))
+        );
 
         // Make sure non repr(C) structures are not processed.
         assert!(!declarations.contains(&String::from(
@@ -1904,7 +2522,7 @@ mod tests {
         )));
 
         // Check function declarations.
-        assert!(declarations.contains(&String::from("extern void with_unsafe_keyword();")));
+        assert!(declarations.contains(&String::from("extern void with_unsafe_keyword(void);")));
         assert!(
             declarations.contains(&String::from("extern void with_int_parameter(int number);"))
         );
@@ -1977,15 +2595,15 @@ mod tests {
         assert!(declarations.contains(&String::from(
             "extern void with_two_parameters(int i, long l);",
         )));
-        assert!(declarations.contains(&String::from("extern bool with_bool_return_type();")));
-        assert!(declarations.contains(&String::from("extern int with_int_return_type();")));
+        assert!(declarations.contains(&String::from("extern bool with_bool_return_type(void);")));
+        assert!(declarations.contains(&String::from("extern int with_int_return_type(void);")));
         // repr(C) struct pointers as parameters.
         assert!(declarations.contains(&String::from(
             "extern void with_struct_ptr_parameter(StructWithReprC* struct_struct_ptr, StructWithReprC** nested_struct_ptr_ptr);"
         )));
         // Boxed struct pointer (allocated on heap by std::boxed::Box<T>).
         assert!(declarations.contains(&String::from(
-            "extern StructWithReprC* new_struct_on_heap();",
+            "extern StructWithReprC* new_struct_on_heap(void);",
         )));
     }
 
@@ -2272,11 +2890,11 @@ pub extern "C" fn from_inline_path() -> u8 { 3 }
         try_write_c_header(&dir.path().join("lib.rs"), &out_header).unwrap();
         let written = std::fs::read_to_string(&out_header).unwrap();
 
-        assert!(written.contains("extern int from_sub();"));
-        assert!(written.contains("extern unsigned int from_leaf();"));
+        assert!(written.contains("extern int from_sub(void);"));
+        assert!(written.contains("extern unsigned int from_leaf(void);"));
         assert!(written.contains("extern int from_inline(int type);"));
-        assert!(written.contains("extern bool from_custom_path();"));
-        assert!(written.contains("extern unsigned char from_inline_path();"));
+        assert!(written.contains("extern bool from_custom_path(void);"));
+        assert!(written.contains("extern unsigned char from_inline_path(void);"));
     }
 
     #[test]
@@ -2310,7 +2928,7 @@ pub union EmptyUnion {
 }
 
 #[unsafe(no_mangle)]
-pub fn generic_fn<T>(x: T) -> T { x }
+pub extern "C" fn generic_fn<T>(x: T) -> T { x }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn consume_tuple(p: TupleStruct) { let _ = p; }
@@ -2325,16 +2943,27 @@ pub extern "C" fn consume_tuple_ptr(p: *mut TupleStruct) { let _ = p; }
         assert!(
             !decls.iter().any(|d| d.contains("TupleStruct {")
                 || d.contains("TransparentOnly")
-                || d.contains("GenericStruct")
-                || d.contains("TaggedEnum")
-                || d.contains("EmptyEnum")
-                || d.contains("EmptyUnion")
+                || d.contains("GenericStruct {")
+                || d.contains("TaggedEnum {")
                 || d.contains("generic_fn")
                 || d.contains("consume_tuple(")),
             "Unexpected declarations: {decls:?}"
         );
+        // Skipped #[repr(C)] types become opaque so pointers to them stay valid C.
+        for name in [
+            "GenericStruct",
+            "TupleStruct",
+            "TaggedEnum",
+            "EmptyEnum",
+            "EmptyUnion",
+        ] {
+            assert!(
+                decls.contains(&format!("typedef struct {name} {name};")),
+                "{name}: {decls:?}"
+            );
+        }
         assert!(decls.contains(&String::from(
-            "extern void consume_tuple_ptr(struct TupleStruct* p);"
+            "extern void consume_tuple_ptr(TupleStruct* p);"
         )));
     }
 
@@ -2435,12 +3064,12 @@ pub extern "C" fn shared_once() {}
         .unwrap();
 
         let decls = try_get_c_declarations(&dir.path().join("lib.rs")).unwrap();
-        assert!(decls.contains(&String::from("extern int from_pkg_mod_rs();")));
-        assert!(decls.contains(&String::from("extern int from_pkg_sub();")));
+        assert!(decls.contains(&String::from("extern int from_pkg_mod_rs(void);")));
+        assert!(decls.contains(&String::from("extern int from_pkg_sub(void);")));
         assert_eq!(
             decls
                 .iter()
-                .filter(|d| d.as_str() == "extern void shared_once();")
+                .filter(|d| d.as_str() == "extern void shared_once(void);")
                 .count(),
             1
         );
@@ -2633,7 +3262,7 @@ pub struct BBuf {
         );
         assert!(
             decls.contains(&String::from(
-                "typedef struct AlignPad { unsigned char a; unsigned long long padding[0]; unsigned char b; } AlignPad;"
+                "typedef struct AlignPad { unsigned char a; unsigned char b __attribute__((aligned(8))); } AlignPad;"
             )),
             "{decls:?}"
         );
@@ -2643,7 +3272,12 @@ pub struct BBuf {
             )),
             "{decls:?}"
         );
-        assert!(!decls.iter().any(|d| d.contains("BadDisc")), "{decls:?}");
+        let bad_disc: Vec<_> = decls.iter().filter(|d| d.contains("BadDisc")).collect();
+        assert_eq!(
+            bad_disc,
+            vec!["typedef struct BadDisc BadDisc;"],
+            "{decls:?}"
+        );
         assert!(
             decls.contains(&String::from(
                 "typedef struct Node { void (*cb)(struct Node); } Node;"
@@ -2678,5 +3312,464 @@ pub struct BBuf {
             )),
             "{decls:?}"
         );
+    }
+
+    /// Writes `files` (relative path, contents) into a temp dir and returns the
+    /// declarations generated from `lib.rs`.
+    fn decls_for(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+        let dir = TempDir::new(name);
+        for (rel, contents) in files {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        try_get_c_declarations(&dir.path().join("lib.rs")).unwrap()
+    }
+
+    fn assert_has(decls: &[String], expected: &str) {
+        assert!(
+            decls.iter().any(|d| d == expected),
+            "missing `{expected}` in {decls:#?}"
+        );
+    }
+
+    #[test]
+    fn regression_non_ascii_identifiers_do_not_panic() {
+        let decls = decls_for(
+            "unicode_idents",
+            &[(
+                "lib.rs",
+                r#"
+#[repr(C)] pub struct Größe { pub wert: i32, pub maß: u8 }
+#[unsafe(no_mangle)] pub extern "C" fn groesse_neu(größe: i32) -> Größe { todo!() }
+#[unsafe(no_mangle)] pub extern "C" fn größe_von(p: *const Größe, 名前: u8) -> i32 { 0 }
+#[repr(C)] pub struct Cb { pub f: extern "C" fn(wert_ä: i32) -> i32 }
+"#,
+            )],
+        );
+        assert_has(
+            &decls,
+            "typedef struct Größe { int wert; unsigned char maß; } Größe;",
+        );
+        assert_has(&decls, "extern Größe groesse_neu(int größe);");
+        assert_has(
+            &decls,
+            "extern int größe_von(const Größe* p, unsigned char 名前);",
+        );
+        assert_has(&decls, "typedef struct Cb { int (*f)(int wert_ä); } Cb;");
+    }
+
+    #[test]
+    fn regression_consts_resolve_through_use_and_qualified_paths() {
+        let decls = decls_for(
+            "scoped_consts",
+            &[
+                (
+                    "lib.rs",
+                    r#"
+pub const N: usize = 4;
+pub const BASE: isize = 10;
+pub mod sub;
+pub mod shadow;
+pub mod glob_user;
+pub mod nested {
+    pub const M: usize = 3;
+    pub mod deeper {
+        #[repr(C)] pub struct ViaSuperSuper { pub a: [u8; super::super::N] }
+        #[repr(C)] pub struct ViaSuperM { pub a: [u8; super::M] }
+    }
+    pub mod reexport {
+        pub use crate::sub::LOCAL as RENAMED;
+    }
+}
+"#,
+                ),
+                (
+                    "sub.rs",
+                    r#"
+use crate::N;
+use crate::BASE as B;
+pub const LOCAL: usize = 6;
+#[repr(C)] pub struct ViaUse { pub a: [u8; N] }
+#[repr(C)] pub struct ViaSuper { pub a: [u8; super::N] }
+#[repr(C)] pub struct ViaCrate { pub a: [u8; crate::N] }
+#[repr(C)] pub struct ViaSelf { pub a: [u8; self::LOCAL] }
+#[repr(C)] pub struct ViaModPath { pub a: [u8; crate::nested::M * 2] }
+#[repr(C)] pub struct ViaReexport { pub a: [u8; crate::nested::reexport::RENAMED] }
+#[repr(C)] pub enum Code { First = B, Second = B + 1, Third = crate::BASE * 2 }
+"#,
+                ),
+                (
+                    "shadow.rs",
+                    r#"
+pub const N: usize = 9;
+#[repr(C)] pub struct Shadowed { pub a: [u8; N], pub b: [u8; crate::N] }
+"#,
+                ),
+                (
+                    "glob_user.rs",
+                    r#"
+use crate::nested::*;
+#[repr(C)] pub struct ViaGlob { pub a: [u8; M] }
+// `N` is neither defined nor imported here, so it falls back to the crate root.
+#[repr(C)] pub struct RootFallback { pub a: [u8; N] }
+"#,
+                ),
+            ],
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaUse { unsigned char a[4]; } ViaUse;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaSuper { unsigned char a[4]; } ViaSuper;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaCrate { unsigned char a[4]; } ViaCrate;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaSelf { unsigned char a[6]; } ViaSelf;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaModPath { unsigned char a[3 * 2]; } ViaModPath;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaReexport { unsigned char a[6]; } ViaReexport;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaSuperSuper { unsigned char a[4]; } ViaSuperSuper;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaSuperM { unsigned char a[3]; } ViaSuperM;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ViaGlob { unsigned char a[3]; } ViaGlob;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct RootFallback { unsigned char a[4]; } RootFallback;",
+        );
+        assert_has(
+            &decls,
+            "typedef enum Code { First = 10, Second = 10 + 1, Third = 10 * 2 } Code;",
+        );
+        // A module-local constant shadows the crate root's.
+        assert_has(
+            &decls,
+            "typedef struct Shadowed { unsigned char a[9]; unsigned char b[4]; } Shadowed;",
+        );
+        // No unresolved identifiers leak into the C output.
+        assert!(
+            !decls
+                .iter()
+                .any(|d| d.contains("[N]") || d.contains("= B") || d.contains("[M]")),
+            "{decls:#?}"
+        );
+    }
+
+    #[test]
+    fn regression_aliases_resolve_through_use_and_qualified_paths() {
+        let decls = decls_for(
+            "scoped_aliases",
+            &[
+                (
+                    "lib.rs",
+                    r#"
+pub type Id = u64;
+#[repr(C)] pub struct Point { pub x: i32 }
+pub type PointAlias = Point;
+pub mod sub;
+pub mod other {
+    pub type Id = u16;
+    pub type Chained = crate::Id;
+    #[repr(C)] pub struct Local { pub id: Id, pub root: super::Id, pub chained: Chained }
+}
+"#,
+                ),
+                (
+                    "sub.rs",
+                    r#"
+use crate::{Id, PointAlias};
+use crate::other::Id as SmallId;
+use crate::other::Chained;
+#[repr(C)] pub struct Rec {
+    pub id: Id,
+    pub p: PointAlias,
+    pub q: crate::Id,
+    pub r: super::Id,
+    pub s: SmallId,
+    pub t: crate::other::Id,
+    pub u: Chained,
+    pub v: *const PointAlias,
+    pub w: [Id; 2],
+}
+#[unsafe(no_mangle)] pub extern "C" fn rec_id(id: Id, small: SmallId) -> Id { id }
+"#,
+                ),
+            ],
+        );
+        assert_has(
+            &decls,
+            "typedef struct Rec { unsigned long long id; Point p; unsigned long long q; unsigned long long r; unsigned short s; unsigned short t; unsigned long long u; const Point* v; unsigned long long w[2]; } Rec;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct Local { unsigned short id; unsigned long long root; unsigned long long chained; } Local;",
+        );
+        assert_has(
+            &decls,
+            "extern unsigned long long rec_id(unsigned long long id, unsigned short small);",
+        );
+        assert!(!decls.iter().any(|d| d.contains("void*")), "{decls:#?}");
+    }
+
+    #[test]
+    fn regression_zero_length_arrays_align_the_next_field() {
+        let decls = decls_for(
+            "zero_len_arrays",
+            &[(
+                "lib.rs",
+                r#"
+#[repr(C)] pub struct Mid { pub a: u8, pub z: [u64; 0], pub b: u8 }
+#[repr(C)] pub struct Tail { pub a: u8, pub b: u16, pub z: [u32; 0] }
+#[repr(C, align(16))] pub struct TailAligned { pub a: u8, pub z: [u64; 0] }
+#[repr(C, packed)] pub struct Packed { pub a: u8, pub z: [u64; 0], pub b: u8 }
+#[repr(C)] pub union U { pub a: u8, pub z: [u32; 0] }
+#[repr(C)] pub struct Elem { pub x: u16, pub z: [Mid; 0], pub y: u8 }
+#[repr(C)] pub struct TwoInARow { pub a: u8, pub z1: [u16; 0], pub z2: [u64; 0], pub b: [u8; 3] }
+#[repr(C)] pub struct ByteZla { pub a: u8, pub z: [u8; 0], pub b: u8 }
+#[repr(C)] pub struct InnerZero { pub a: u8, pub z: [[u32; 0]; 4], pub b: u8 }
+#[repr(C)] pub struct OnlyZla { pub z: [u64; 0] }
+"#,
+            )],
+        );
+        assert_has(
+            &decls,
+            "typedef struct Mid { unsigned char a; unsigned char b __attribute__((aligned(8))); } Mid;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct __attribute__((aligned(4))) Tail { unsigned char a; unsigned short b; } Tail;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct __attribute__((aligned(16))) TailAligned { unsigned char a; } TailAligned;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct __attribute__((packed)) Packed { unsigned char a; unsigned char b; } Packed;",
+        );
+        assert_has(
+            &decls,
+            "typedef union __attribute__((aligned(4))) U { unsigned char a; } U;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct Elem { unsigned short x; unsigned char y __attribute__((aligned(__alignof__(Mid)))); } Elem;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct TwoInARow { unsigned char a; unsigned char b[3] __attribute__((aligned(8))); } TwoInARow;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct ByteZla { unsigned char a; unsigned char b; } ByteZla;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct InnerZero { unsigned char a; unsigned char b __attribute__((aligned(4))); } InnerZero;",
+        );
+        assert_has(&decls, "typedef struct OnlyZla OnlyZla;");
+        assert!(!decls.iter().any(|d| d.contains("[0]")), "{decls:#?}");
+        // `Elem` needs `Mid` to be complete first.
+        let mid = decls
+            .iter()
+            .position(|d| d.contains("struct Mid {"))
+            .unwrap();
+        let elem = decls
+            .iter()
+            .position(|d| d.contains("struct Elem {"))
+            .unwrap();
+        assert!(mid < elem);
+    }
+
+    #[test]
+    fn regression_struct_with_skipped_value_field_is_forward_declared() {
+        let decls = decls_for(
+            "skipped_by_value",
+            &[(
+                "lib.rs",
+                r#"
+#[repr(C)] pub struct Pair(pub i32, pub i32);
+#[repr(C)] pub struct Wrap { pub p: Pair, pub z: i32 }
+#[repr(C)] pub struct Outer { pub w: Wrap }
+#[repr(C)] pub struct UsesPtr { pub w: *mut Wrap, pub o: *const Outer }
+#[unsafe(no_mangle)] pub unsafe extern "C" fn wrap_ptr(w: *const Wrap) -> i32 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn wrap_by_value(w: Wrap) {}
+"#,
+            )],
+        );
+        assert_has(&decls, "typedef struct Pair Pair;");
+        assert_has(&decls, "typedef struct Wrap Wrap;");
+        // Skipping cascades to structs that contain `Wrap` by value.
+        assert_has(&decls, "typedef struct Outer Outer;");
+        assert_has(
+            &decls,
+            "typedef struct UsesPtr { Wrap* w; const Outer* o; } UsesPtr;",
+        );
+        assert_has(&decls, "extern int wrap_ptr(const Wrap* w);");
+        assert!(
+            !decls.iter().any(|d| d.contains("wrap_by_value")),
+            "{decls:#?}"
+        );
+        assert!(!decls.iter().any(|d| d.contains("Wrap {")), "{decls:#?}");
+    }
+
+    #[test]
+    fn regression_only_c_abi_functions_are_emitted() {
+        let decls = decls_for(
+            "abi_filter",
+            &[(
+                "lib.rs",
+                r#"
+#[unsafe(no_mangle)] pub fn rust_abi(x: f32) -> f32 { x }
+#[unsafe(no_mangle)] pub unsafe fn rust_abi_unsafe() {}
+#[unsafe(no_mangle)] pub extern "Rust" fn explicit_rust_abi() {}
+#[unsafe(no_mangle)] pub extern "C" fn c_abi() {}
+#[unsafe(no_mangle)] pub extern "system" fn system_abi() {}
+#[unsafe(no_mangle)] pub extern "C-unwind" fn c_unwind_abi() {}
+#[unsafe(no_mangle)] pub extern "system-unwind" fn system_unwind_abi() {}
+#[unsafe(no_mangle)] pub extern fn bare_extern() {}
+"#,
+            )],
+        );
+        assert_eq!(
+            decls,
+            vec![
+                "extern void c_abi(void);",
+                "extern void system_abi(void);",
+                "extern void c_unwind_abi(void);",
+                "extern void system_unwind_abi(void);",
+                "extern void bare_extern(void);",
+            ]
+        );
+    }
+
+    #[test]
+    fn regression_rust_char_is_uint32() {
+        let decls = decls_for(
+            "rust_char",
+            &[(
+                "lib.rs",
+                r#"
+use core::ffi::c_char;
+#[repr(C)] pub struct Glyph { pub c: char, pub w: u8, pub raw: c_char, pub prim: core::primitive::char }
+#[repr(C)] pub struct CharZla { pub a: u8, pub z: [char; 0], pub b: u8 }
+#[unsafe(no_mangle)] pub extern "C" fn next_char(c: char) -> char { c }
+"#,
+            )],
+        );
+        assert_has(
+            &decls,
+            "typedef struct Glyph { uint32_t c; unsigned char w; char raw; uint32_t prim; } Glyph;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct CharZla { unsigned char a; unsigned char b __attribute__((aligned(4))); } CharZla;",
+        );
+        assert_has(&decls, "extern uint32_t next_char(uint32_t c);");
+    }
+
+    #[test]
+    fn regression_pointers_to_non_repr_c_types_are_opaque() {
+        let decls = decls_for(
+            "opaque_pointers",
+            &[(
+                "lib.rs",
+                r#"
+use core::ptr::NonNull;
+pub struct Engine { v: Vec<u8> }
+pub enum State { A, B }
+pub struct Gen<T>(T);
+#[repr(C)] pub struct Holder { pub e: *mut Engine, pub s: *const State, pub g: *mut Gen<u8> }
+#[unsafe(no_mangle)] pub extern "C" fn engine_new() -> *mut Engine { todo!() }
+#[unsafe(no_mangle)] pub unsafe extern "C" fn engine_free(e: *mut Engine) {}
+#[unsafe(no_mangle)] pub extern "C" fn engine_boxed() -> Box<Engine> { todo!() }
+#[unsafe(no_mangle)] pub extern "C" fn engine_opt(e: Option<Box<Engine>>, r: Option<&Engine>, n: NonNull<Engine>) {}
+#[unsafe(no_mangle)] pub extern "C" fn engine_pp(e: *mut *mut Engine, c: *const crate::Engine) {}
+#[unsafe(no_mangle)] pub extern "C" fn unknown_ptrs(f: *mut std::fs::File, v: *const Vec<u8>, b: Box<std::string::String>, pp: *mut *mut std::fs::File) {}
+"#,
+            )],
+        );
+        assert_eq!(
+            &decls[..3],
+            &[
+                "typedef struct Engine Engine;",
+                "typedef struct State State;",
+                "typedef struct Gen Gen;",
+            ],
+            "forward declarations come first: {decls:#?}"
+        );
+        assert_has(
+            &decls,
+            "typedef struct Holder { Engine* e; const State* s; Gen* g; } Holder;",
+        );
+        assert_has(&decls, "extern Engine* engine_new(void);");
+        assert_has(&decls, "extern void engine_free(Engine* e);");
+        assert_has(&decls, "extern Engine* engine_boxed(void);");
+        assert_has(
+            &decls,
+            "extern void engine_opt(Engine* e, const Engine* r, Engine* n);",
+        );
+        assert_has(
+            &decls,
+            "extern void engine_pp(Engine** e, const Engine* c);",
+        );
+        assert_has(
+            &decls,
+            "extern void unknown_ptrs(void* f, const void* v, void* b, void** pp);",
+        );
+        assert!(
+            !decls
+                .iter()
+                .any(|d| d.contains("void**") && !d.contains("void** pp")),
+            "{decls:#?}"
+        );
+    }
+
+    #[test]
+    fn regression_empty_parameter_lists_are_void() {
+        let decls = decls_for(
+            "void_params",
+            &[(
+                "lib.rs",
+                r#"
+#[repr(C)] pub struct S { pub cb: extern "C" fn(), pub opt: Option<unsafe extern "C" fn() -> i32> }
+#[unsafe(no_mangle)] pub extern "C" fn get_zero() -> i32 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn nothing() {}
+#[unsafe(no_mangle)] pub extern "C" fn take_cb(cb: extern "C" fn()) {}
+#[unsafe(no_mangle)] pub extern "C" fn get_cb() -> Option<extern "C" fn()> { None }
+#[unsafe(no_mangle)] pub unsafe extern "C" fn log(fmt: *const u8, ...) {}
+"#,
+            )],
+        );
+        assert_has(
+            &decls,
+            "typedef struct S { void (*cb)(void); int (*opt)(void); } S;",
+        );
+        assert_has(&decls, "extern int get_zero(void);");
+        assert_has(&decls, "extern void nothing(void);");
+        assert_has(&decls, "extern void take_cb(void (*cb)(void));");
+        assert_has(&decls, "extern void (*get_cb(void))(void);");
+        assert_has(&decls, "extern void log(const unsigned char* fmt, ...);");
+        assert!(!decls.iter().any(|d| d.contains("()")), "{decls:#?}");
     }
 }

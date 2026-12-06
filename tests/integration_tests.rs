@@ -285,7 +285,7 @@ int verify_types(Config* cfg, OpaqueCtx* ctx, const char* const* argv) {
     let generated = fs::read_to_string(&header_path).unwrap();
     assert!(!generated.contains("hidden_in_any_test"));
     assert!(generated.contains("unsigned char fixed_buf[16];"));
-    assert!(generated.contains("extern void halt_never();"));
+    assert!(generated.contains("extern void halt_never(void);"));
 }
 
 #[test]
@@ -345,4 +345,152 @@ int check_example_api(Counter* c, const IntVector3* v, const IntHistogram* h) {
         .warnings_into_errors(true)
         .try_compile("example_lib_c_check")
         .expect("Generated example.h failed strict C compiler check");
+}
+
+/// Defines the fixture types natively in this test crate *and* captures the
+/// same tokens as source text for genbind, so the C layout can be checked
+/// against the real Rust layout.
+macro_rules! layout_fixture {
+    ($($item:item)*) => {
+        #[allow(dead_code, improper_ctypes_definitions, clippy::all)]
+        mod fixture {
+            $($item)*
+        }
+        const FIXTURE_SRC: &str = stringify!($($item)*);
+    };
+}
+
+layout_fixture! {
+    pub struct Engine { v: Vec<u8> }
+    #[repr(C)] pub struct ZlaMid { pub a: u8, pub z: [u32; 0], pub b: u8 }
+    #[repr(C)] pub struct ZlaWide { pub a: u8, pub z: [u64; 0], pub b: u8, pub c: [u8; 3] }
+    #[repr(C)] pub struct ZlaTail { pub a: u8, pub b: u16, pub z: [u64; 0] }
+    #[repr(C)] pub struct ZlaInner { pub a: u8, pub z: [[u32; 0]; 4], pub b: u8 }
+    #[repr(C)] pub struct ZlaElem { pub x: u16, pub z: [ZlaMid; 0], pub y: u8 }
+    #[repr(C, packed)] pub struct ZlaPacked { pub a: u8, pub z: [u64; 0], pub b: u8 }
+    #[repr(C, align(16))] pub struct ZlaAligned { pub a: u8, pub z: [u32; 0], pub b: u8 }
+    #[repr(C)] #[derive(Clone, Copy)] pub union ZlaUnion { pub a: u8, pub z: [u64; 0] }
+    #[repr(C)] pub struct Glyph { pub c: char, pub w: u8, pub cs: [char; 2] }
+    #[repr(C)] pub struct Pair(pub i32, pub i32);
+    #[repr(C)] pub struct Wrap { pub p: Pair, pub z: i32 }
+    #[repr(C)] pub struct Holder {
+        pub e: *mut Engine,
+        pub f: *const std::fs::File,
+        pub w: *const Wrap,
+        pub cb: Option<extern "C" fn()>,
+        pub tail: u8,
+    }
+    #[unsafe(no_mangle)] pub extern "C" fn rgfix_engine_new() -> Box<Engine> { Box::new(Engine { v: Vec::new() }) }
+    #[unsafe(no_mangle)] pub unsafe extern "C" fn rgfix_engine_free(e: *mut Engine) { drop(unsafe { Box::from_raw(e) }); }
+    #[unsafe(no_mangle)] pub extern "C" fn rgfix_next_char(c: char) -> char { c }
+    #[unsafe(no_mangle)] pub unsafe extern "C" fn rgfix_wrap_z(w: *const Wrap) -> i32 { unsafe { (*w).z } }
+    #[unsafe(no_mangle)] pub extern "C" fn rgfix_nothing() {}
+    #[unsafe(no_mangle)] pub fn rgfix_rust_abi(x: f32) -> f32 { x }
+}
+
+#[test]
+fn regression_fixes_match_rust_layout_in_strict_c() {
+    use fixture::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    let dir = TempDir::new("regression_layout");
+    let src = dir.path().join("lib.rs");
+    let header_path = dir.path().join("fixture.h");
+    fs::write(&src, FIXTURE_SRC).unwrap();
+    genbind::try_write_c_header(&src, &header_path).unwrap();
+    let header = fs::read_to_string(&header_path).unwrap();
+
+    assert!(!header.contains("[0]"), "{header}");
+    assert!(!header.contains("void**"), "{header}");
+    assert!(!header.contains("()"), "{header}");
+    assert!(!header.contains("rgfix_rust_abi"), "{header}");
+    assert!(header.contains("typedef struct Engine Engine;"), "{header}");
+    assert!(header.contains("typedef struct Wrap Wrap;"), "{header}");
+    assert!(
+        header.contains("extern Engine* rgfix_engine_new(void);"),
+        "{header}"
+    );
+    assert!(
+        header.contains("extern uint32_t rgfix_next_char(uint32_t c);"),
+        "{header}"
+    );
+    assert!(
+        header.contains("extern int rgfix_wrap_z(const Wrap* w);"),
+        "{header}"
+    );
+
+    // C99 has no _Static_assert; a negative array size fails the build instead.
+    let mut checks = String::new();
+    let mut check = |name: String, c_expr: String, rust_value: usize| {
+        checks.push_str(&format!(
+            "typedef char check_{name}[({c_expr}) == {rust_value} ? 1 : -1];\n"
+        ));
+    };
+    macro_rules! layout {
+        ($ty:ident { $($field:ident),* }) => {
+            check(
+                format!("{}_size", stringify!($ty)),
+                format!("sizeof({})", stringify!($ty)),
+                size_of::<$ty>(),
+            );
+            check(
+                format!("{}_align", stringify!($ty)),
+                format!("offsetof(struct {{ char c; {} t; }}, t)", stringify!($ty)),
+                align_of::<$ty>(),
+            );
+            $(
+                check(
+                    format!("{}_{}", stringify!($ty), stringify!($field)),
+                    format!("offsetof({}, {})", stringify!($ty), stringify!($field)),
+                    offset_of!($ty, $field),
+                );
+            )*
+        };
+    }
+    layout!(ZlaMid { a, b });
+    layout!(ZlaWide { a, b, c });
+    layout!(ZlaTail { a, b });
+    layout!(ZlaInner { a, b });
+    layout!(ZlaElem { x, y });
+    layout!(ZlaPacked { a, b });
+    layout!(ZlaAligned { a, b });
+    layout!(ZlaUnion { a });
+    layout!(Glyph { c, w, cs });
+    layout!(Holder { e, f, w, cb, tail });
+
+    let c_src = dir.path().join("check_layout.c");
+    fs::write(
+        &c_src,
+        format!(
+            "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include \"fixture.h\"\n\n{checks}\n\
+             int use_api(void) {{\n    Engine* e = rgfix_engine_new();\n    rgfix_engine_free(e);\n    rgfix_nothing();\n    return (int)rgfix_next_char((uint32_t)65);\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let host = host_triple();
+    let cc_out_dir = dir.path().join("cc_out");
+    fs::create_dir_all(&cc_out_dir).unwrap();
+    let mut build = cc::Build::new();
+    build
+        .file(&c_src)
+        .include(dir.path())
+        .target(&host)
+        .host(&host)
+        .opt_level(0)
+        .out_dir(&cc_out_dir)
+        .warnings_into_errors(true);
+    if build.get_compiler().is_like_msvc() {
+        // The generated header uses GCC/Clang `__attribute__` for layout.
+        return;
+    }
+    build
+        .flag("-std=c99")
+        .flag("-pedantic")
+        .flag("-Wall")
+        .flag("-Wextra")
+        .flag_if_supported("-Wstrict-prototypes");
+    build
+        .try_compile("regression_layout_check")
+        .unwrap_or_else(|e| panic!("layout check failed: {e}\n{header}\n{checks}"));
 }
