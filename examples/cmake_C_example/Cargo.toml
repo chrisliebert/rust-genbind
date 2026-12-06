@@ -8,12 +8,12 @@ authors = ["Chris Liebert <cbert745@gmail.com>"]
 build = "build.rs"
 
 [build-dependencies]
-cmake = "0.1"
+cmake = "0.1.58"
 genbind = { path = "../.." }
 
 [dev-dependencies]
 examplelib = { path = "../library" }
-libc = "0.2"
+libc = "0.2.191"
 
 [lib]
 name = "cmake_example_tests"

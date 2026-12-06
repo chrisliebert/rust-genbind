@@ -8,7 +8,7 @@ authors = ["Chris Liebert <cbert745@gmail.com>"]
 build = "build.rs"
 
 [dependencies]
-libc = "0.2"
+libc = "0.2.191"
 
 [build-dependencies]
 genbind = { path = "../.." }
