@@ -6,10 +6,19 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["chrisliebert <cbert745@gmail.com>"]
-description = "Automatically generates C FFI header declarations for unmangled Rust functions."
-keywords = ["FFI", "libc", "Rust", "C", "bindings"]
+description = "Generates C header declarations from Rust #[repr(C)] types and #[no_mangle] functions."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/chrisliebert/rust-genbind"
+documentation = "https://docs.rs/genbind"
+keywords = ["ffi", "bindings", "codegen", "header", "c"]
+categories = ["development-tools::ffi", "development-tools::build-utils"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/README.md",
+    "/LICENSE",
+]
 
 [dependencies]
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit-mut"] }

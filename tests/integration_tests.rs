@@ -294,10 +294,13 @@ fn example_library_header_is_valid_c() {
     let header_path = dir.path().join("example.h");
     let c_src = dir.path().join("check_example.c");
 
+    // Packaged copy of examples/library/lib.rs. Cargo omits the example
+    // crates (nested packages) from the crates.io tarball, so the test
+    // cannot depend on that path after `cargo package`.
     let example_lib = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples")
-        .join("library")
-        .join("lib.rs");
+        .join("tests")
+        .join("fixtures")
+        .join("example_library.rs");
     genbind::try_write_c_header(&example_lib, &header_path).unwrap();
 
     let header = fs::read_to_string(&header_path).unwrap();
@@ -637,4 +640,19 @@ fn default_header_works_in_c99_and_cxx() {
     let contains = |needle: &[u8]| object.windows(needle.len()).any(|w| w == needle);
     assert!(contains(b"rgcxx_link_probe"));
     assert!(!contains(b"_Z16rgcxx_link_probe"), "symbol was C++-mangled");
+}
+
+#[test]
+fn example_library_fixture_matches_repo_example() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example = root.join("examples/library/lib.rs");
+    if !example.exists() {
+        return; // omitted from the crates.io package
+    }
+    let fixture = root.join("tests/fixtures/example_library.rs");
+    assert_eq!(
+        fs::read_to_string(example).unwrap(),
+        fs::read_to_string(fixture).unwrap(),
+        "tests/fixtures/example_library.rs must match examples/library/lib.rs"
+    );
 }

@@ -1,77 +1,53 @@
-# rust-genbind
+# genbind
 
-`genbind` parses a Rust crate starting from its root file (following `mod` declarations into submodules) and writes C header declarations for any `#[repr(C)]` types and `#[unsafe(no_mangle)]` / `#[no_mangle]` `extern "C"` functions it finds.
+Generate C header declarations from Rust `#[repr(C)]` types and `#[no_mangle]` functions.
 
-It parses syntax with `syn` rather than running `rustc` or expanding macros. By default the header is self-contained for C and C++: it has an include guard, the standard `#include`s its declarations need, and an `extern "C"` block. Raw mode (`--raw`, or `HeaderOptions::new().raw(true)`) emits only the declarations, with no preprocessor lines, so the output can go straight to LuaJIT's `ffi.cdef` or Python's `cffi`.
+## When to use it
 
-## How to use it
+`genbind` walks syntax with `syn`. It does not run `rustc` or expand macros, and it does not need a compiled crate. That makes it a good fit when your FFI is handwritten `#[repr(C)]` types and `#[no_mangle]` `extern "C"` functions, and you want either a self-contained C/C++ header or raw declarations for LuaJIT or Python's `cffi`.
 
-You'll need Rust 1.85 or newer (2024 edition).
+[cbindgen](https://github.com/mozilla/cbindgen) is more mature and more configurable. Prefer it if you need macro-generated items, types resolved from dependencies, `#[cfg]`/feature-accurate output, or extensive rename and layout options.
 
-In your library's `Cargo.toml`, set `crate-type` to build a C-compatible library and add `genbind` as a build dependency:
+## Install
+
+Rust 1.85 or later (2024 edition).
+
+```sh
+cargo install genbind
+```
+
+Or as a build dependency:
 
 ```toml
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [build-dependencies]
-genbind = { path = "path/to/rust-genbind" }
+genbind = "0.2"
 ```
 
-Then call it from `build.rs`:
+## Quick start
 
-```rust
-use std::path::Path;
+Given `lib.rs`:
 
-fn main() {
-    println!("cargo:rerun-if-changed=src/lib.rs");
-    genbind::write_c_header(Path::new("src/lib.rs"), Path::new("bindings.h"));
-}
-```
-
-If you want a `Result` instead of panicking on bad input, use `genbind::try_write_c_header` or `genbind::try_get_c_declarations`. For raw output, use `genbind::write_c_header_with_options` / `try_write_c_header_with_options` with `&genbind::HeaderOptions::new().raw(true)`.
-
-You can also run it directly as a CLI tool:
-
-```sh
-cargo run -- path/to/lib.rs path/to/output.h        # guarded C/C++ header
-cargo run -- --raw path/to/lib.rs path/to/output.h  # declarations only (LuaJIT / cffi)
-```
-
-`genbind` refuses to write the header over the input file or any module file it parsed (including through a symlink or, on Unix, a hard link), and exits with an error without touching it.
-
-## What it outputs
-
-Given a file like this:
-
-```rust
-use core::ffi::c_char;
-
+```rust,ignore
 #[repr(C)]
-pub struct IntVector3 {
+pub struct Point {
     pub x: i32,
     pub y: i32,
-    pub z: i32,
-}
-
-/// # Safety
-/// `a` and `b` must be non-null, aligned pointers to `IntVector3`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn add_vectors(a: *const IntVector3, b: *const IntVector3) -> IntVector3 {
-    unsafe {
-        IntVector3 {
-            x: (*a).x + (*b).x,
-            y: (*a).y + (*b).y,
-            z: (*a).z + (*b).z,
-        }
-    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn print_cstr(msg: *const c_char) { /* ... */ }
+pub extern "C" fn add_points(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
 ```
 
-`genbind` writes (to `bindings.h`):
+```sh
+genbind lib.rs bindings.h
+```
+
+writes `bindings.h`:
 
 ```c
 #ifndef GENBIND_BINDINGS_H
@@ -81,9 +57,8 @@ pub extern "C" fn print_cstr(msg: *const c_char) { /* ... */ }
 extern "C" {
 #endif
 
-typedef struct IntVector3 { int x; int y; int z; } IntVector3;
-extern IntVector3 add_vectors(const IntVector3* a, const IntVector3* b);
-extern void print_cstr(const char* msg);
+typedef struct Point { int x; int y; } Point;
+extern Point add_points(Point a, Point b);
 
 #ifdef __cplusplus
 }
@@ -92,26 +67,90 @@ extern void print_cstr(const char* msg);
 #endif /* GENBIND_BINDINGS_H */
 ```
 
-The guard macro is `GENBIND_` plus the output file name upper-cased, with anything other than ASCII letters and digits replaced by `_` (`my-lib.h` → `GENBIND_MY_LIB_H`). `#include <stdbool.h>`, `<stddef.h>`, and `<stdint.h>` are added only when the declarations use `bool`, `size_t`/`ptrdiff_t`, or the `<stdint.h>` types (e.g. `uint32_t` for Rust `char`). With `--raw`, only the three declaration lines are written.
+`--raw` writes only the two declaration lines (no guard, `#include`s, or `extern "C"` wrapper).
 
-Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including integer discriminants), it handles:
+## Command line
 
-- `#[unsafe(no_mangle)]` and `#[no_mangle]` functions with a C-callable ABI (`extern "C"`, `extern "system"`, their `-unwind` variants, `unsafe`, and variadic `...` args). A `#[no_mangle] pub fn` without `extern "C"` uses the Rust ABI, so it's skipped with a warning.
-- Nested inline `mod foo { ... }` blocks, external `mod foo;` files, and `#[path = "..."]` attributes (anything under `#[cfg(test)]` is ignored)
-- Opaque structs (unit structs or structs containing only `PhantomData` / `[T; 0]` become `typedef struct Foo Foo;`) and self-referential or cyclic pointers (`struct Foo*`)
-- Non-generic `type` aliases and integer `const` values used in `[T; N]` array sizes and enum discriminants, including ones brought in with `use`, `crate::`, `super::`, or `self::` paths
-- Zero-length arrays with alignment above 1 byte (`[u64; 0]`) are dropped, and their alignment is applied to the next field with `__attribute__((aligned(...)))`, the same GCC/Clang attribute used for `packed`/`align`. For primitive and pointer element types the alignment comes from a helper struct (`typedef struct genbind_align_unsigned_long_long { unsigned long long x; } genbind_align_unsigned_long_long;` + `__alignof__(genbind_align_unsigned_long_long)`), so it matches Rust on every target, including i686 where `u64`/`f64` are 4-byte aligned
-- Pointers to crate types without `#[repr(C)]` (`*mut Engine`, `Box<Engine>`) become opaque `typedef struct Engine Engine;` + `Engine*`. A `#[repr(C)]` type that can't be emitted (generic, tuple struct, enum with fields, or a field that can't be emitted) is declared opaque the same way, with a warning
+```text
+Usage: genbind [--raw] <input_source>.rs <output_header>.h
+       genbind [--help | --version]
+
+Options:
+  --raw          Emit only the declarations: no include guard, no #include
+                 lines, no extern "C" wrapper (for LuaJIT ffi.cdef / cffi)
+  -h, --help     Print this help
+  -V, --version  Print the version
+```
+
+Flags may appear in any position (`genbind --raw lib.rs out.h` and `genbind lib.rs out.h --raw` are the same). `--help` prints the crate name, version, and description on stdout and the usage text above on stderr. `--version` prints `genbind 0.2.0` on stdout.
+
+| Exit code | When |
+| --- | --- |
+| 0 | Success, `--help`, or `--version` |
+| 1 | Bad arguments, unknown flag, read/parse/write error, or output would overwrite a source file |
+
+If the output path is the input file or any module file that was parsed (including through a symlink, or a hard link on Unix), `genbind` exits 1, prints `Error: Refusing to write …; choose a different output path`, and writes nothing.
+
+On success it prints `Reading source from …` and `Wrote …` to stdout. Warnings (for example a skipped Rust-ABI function) go to stderr, but the exit code is still 0.
+
+## Library API
+
+`write_c_header` and `try_write_c_header` write a default (guarded) header. `write_c_header_with_options` and `try_write_c_header_with_options` take a `HeaderOptions` (use `.raw(true)` for bare declarations). `try_get_c_declarations` / `get_c_declarations` return the declaration lines without writing a file. The `write_*` functions panic on error; the `try_*` functions return `Result`.
+
+```rust
+use std::fs;
+use genbind::HeaderOptions;
+
+let dir = std::env::temp_dir().join("genbind_readme_api");
+fs::create_dir_all(&dir).unwrap();
+let src = dir.join("lib.rs");
+let header = dir.join("bindings.h");
+fs::write(
+    &src,
+    r#"
+    #[repr(C)]
+    pub struct Point { pub x: i32, pub y: i32 }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn add_points(a: Point, b: Point) -> Point {
+        Point { x: a.x + b.x, y: a.y + b.y }
+    }
+    "#,
+)
+.unwrap();
+
+genbind::write_c_header(&src, &header); // default: guard + extern "C"
+genbind::write_c_header_with_options(&src, &header, &HeaderOptions::new().raw(true));
+assert_eq!(
+    fs::read_to_string(&header).unwrap(),
+    "typedef struct Point { int x; int y; } Point;\nextern Point add_points(Point a, Point b);\n",
+);
+
+let _ = fs::remove_dir_all(&dir);
+```
+
+From `build.rs`:
+
+```rust,no_run
+use std::path::Path;
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    genbind::write_c_header(Path::new("src/lib.rs"), Path::new("bindings.h"));
+}
+```
+
+The include guard is `GENBIND_` plus the output file name in uppercase, with every character that is not an ASCII letter or digit replaced by `_` (`my-lib.h` → `GENBIND_MY_LIB_H`). Default headers also `#include` `<stdbool.h>`, `<stddef.h>`, or `<stdint.h>` only when a declaration uses `bool`, `size_t`/`ptrdiff_t`, or a `<stdint.h>` type such as `uint32_t`.
 
 ## Type mapping
 
-`c_*` types work from `core::ffi`, `std::ffi`, `std::os::raw`, `libc`, or bare names.
+`c_*` types are recognized from `core::ffi`, `std::ffi`, `std::os::raw`, `libc`, or as bare names.
 
 | Rust | C |
 | --- | --- |
 | `()` / `!` | `void` |
 | `bool` | `bool` |
-| `char` | `uint32_t` (Rust `char` is a 32-bit Unicode scalar value) |
+| `char` | `uint32_t` (a Rust `char` is a 32-bit Unicode scalar value) |
 | `c_void` | `void` |
 | `c_char`, `c_schar` | `char` |
 | `c_uchar`, `u8` | `unsigned char` |
@@ -126,7 +165,7 @@ Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including int
 | `c_float`, `f32` | `float` |
 | `c_double`, `f64` | `double` |
 | `usize` / `isize` | `size_t` / `ptrdiff_t` |
-| `*const T` / `&T` | `const T*` (`T* const*` for pointers to pointers) |
+| `*const T` / `&T` | `const T*` (`T* const*` for a pointer to a pointer) |
 | `*mut T` / `&mut T` / `Box<T>` / `NonNull<T>` | `T*` |
 | `Option<Box<T>>` / `Option<NonNull<T>>` / `Option<&T>` | `T*` / `const T*` |
 | `[T; N]` | `T name[N]` |
@@ -134,54 +173,69 @@ Alongside regular `#[repr(C)]` structs, unions, and C-style enums (including int
 | `extern "C" fn()` / no parameters | `R (*name)(void)` / `R f(void)` |
 | pointer to an unknown type | `void*` |
 
-## Caveats
+`#[repr(C)]` structs, unions, and C-style enums (including integer discriminants) become `typedef` declarations. `#[repr(C, packed)]` and `#[repr(C, align(N))]` use GCC/Clang `__attribute__((packed))` / `aligned(N)`.
 
-A few things to keep in mind since `genbind` only walks syntax:
+Zero-length arrays (`[T; 0]`) are dropped. If `T` has alignment greater than 1, that alignment is applied to the next field (or the whole type) with `__attribute__((aligned(...)))`. For primitives and pointers the alignment comes from a helper such as `typedef struct genbind_align_unsigned_long_long { unsigned long long x; } …` plus `__alignof__(…)`, so it matches Rust on every target, including i686 where `u64`/`f64` are 4-byte aligned.
 
-- `#[cfg(...)]` attributes other than `#[cfg(test)]` aren't evaluated.
-- Generics, enums with fields, and non-opaque tuple structs don't have a direct C equivalent, so they're skipped with a warning on `stderr`. Unrecognized types fall back to `void*` (pointers to unrecognized types are `void*` too, never `void**`).
-- `libc::int8_t` through `uint64_t` map to `char`/`short`/`int`/`long` for backwards compatibility with older tests (`long` is 32-bit on Windows), so stick to `i8`..`u64` or `c_*` types in new code.
-- Raw-mode headers (and `try_get_c_declarations`) have no `#include` lines, so C code compiled in pre-C23 mode needs `<stdbool.h>` for `bool`, `<stddef.h>` for `size_t` / `ptrdiff_t`, and `<stdint.h>` for `uint32_t` (Rust `char`) and `intptr_t` / `uintptr_t` before including them. Default-mode headers include what they need.
+A pointer to a crate type that is not `#[repr(C)]` becomes an opaque `typedef struct Engine Engine;` plus `Engine*`. A `#[repr(C)]` type that cannot be emitted (generic, tuple struct, enum with fields, or a field that cannot be emitted) is declared opaque the same way, with a warning.
 
-## Examples and tests
+## What is exported
 
-Run `cargo test` in the repo root to run the unit tests, doc tests, CLI tests, and a C compile check via `cc`.
+A function is emitted when it has `#[no_mangle]` or `#[unsafe(no_mangle)]` and a C-callable ABI: `extern "C"`, `extern "system"`, their `-unwind` variants, or a bare `extern fn` (which defaults to `"C"`). `unsafe` and variadic `...` arguments are allowed. The `pub` keyword is not required.
 
-There are also two example crates under [examples/](examples/README.md): a small Rust library with a LuaJIT FFI script (`examples/library`) and a CMake C project that links against it (`examples/cmake_C_example`).
+A `#[no_mangle]` function without a C ABI uses the Rust ABI and is skipped with a warning on stderr. Associated functions in `impl` blocks, functions with only `#[export_name]`, and `#[no_mangle]` statics are not emitted.
 
-## SWIG and LuaJIT
+## Modules and `use`
 
-With a `.h` file generated, you can feed it to SWIG to target Python or other languages. Create `mywrapper.i`:
+Parsing starts at the file you pass in and follows inline `mod foo { … }` blocks, external `mod foo;` files, and `#[path = "…"]`. Items under `#[cfg(test)]` are ignored.
 
-```swig
-#ifndef _MYWRAPPER_I_
-#define _MYWRAPPER_I_
+Non-generic `type` aliases and integer `const` values are resolved when used as `[T; N]` lengths or enum discriminants, including through `use`, `crate::`, `super::`, and `self::`. A local definition beats an explicit import, which beats a glob import.
 
-#ifdef SWIG
+## Using the header
 
- %module mywrapperlibrary
+**C.** Include the default header; it is self-contained (it pulls in `<stdbool.h>`, `<stddef.h>`, or `<stdint.h>` only when needed). A GCC/Clang-compatible compiler is required if the header uses `__attribute__` (`packed`, `align`, or zero-length-array alignment).
 
- %{
-  #include "mywrapper.i"
-  #include <stdbool.h>
-  #include <stddef.h>
-  #include <stdint.h>
-  #include "mywrapper.h"
- %}
-
- %include "mywrapper.h"
-
-#endif /* SWIG */
-
-#endif /* _MYWRAPPER_I_ */
+```c
+#include "bindings.h"
 ```
 
-Then run e.g. `swig -python mywrapper.i` (see https://www.swig.org/tutorial.html).
+With `--raw`, include those standard headers yourself when you use `bool`, `size_t`/`ptrdiff_t`, or `uint32_t` (pre-C23).
 
-SWIG understands the default (guarded) header: it skips the `#include`s and handles the `__cplusplus` block.
+**C++.** Include the default header; the `extern "C"` wrapper is already there. You can include it twice (the include guard allows it). Do not use C++ keywords as Rust parameter or field names (`this`, `class`, …): they are copied into the header as-is.
 
-Building as `"cdylib"` also lets you load the library from LuaJIT with `ffi.load` and `ffi.cdef` — generate the header with `--raw` (`ffi.cdef` can't parse preprocessor lines) and pass `ffi.load` the full library file name (`target/debug/libexamplelib.so`, `.dylib`, or `examplelib.dll`). See [examples/library/example_luajitffi.lua](examples/library/example_luajitffi.lua). If you return heap-allocated `#[repr(C)]` structs via `Box`, expose a matching free function on the Rust side instead of letting C/Lua `free()` Rust-allocated memory.
+**LuaJIT.** Generate with `--raw` (`ffi.cdef` cannot parse preprocessor lines). Pass `ffi.load` the full library file name (`target/debug/libfoo.so`, `.dylib`, or `foo.dll`); a bare `target/debug/foo` is not enough. See [examples/library/example_luajitffi.lua](https://github.com/chrisliebert/rust-genbind/blob/master/examples/library/example_luajitffi.lua). If you return a heap-allocated value via `Box`, export a matching free function; do not `free()` Rust allocations from Lua.
+
+```lua
+local ffi = require("ffi")
+ffi.cdef(io.open("bindings.h"):read("*a"))
+local lib = ffi.load("target/debug/libexamplelib.so")
+```
+
+**Python cffi.** Also use `--raw`. cffi cannot parse `__attribute__` or preprocessor directives, so skip or strip those typedefs (for example `packed` / `aligned` types) before `ffi.cdef`.
+
+**SWIG.** It can read the default header's include guard and `extern "C"` block, but it fails on `__attribute__` lines. Use `--raw` and strip those lines, or avoid `packed` / `align` / zero-length arrays if you need SWIG as-is.
+
+## Examples
+
+The example crates live in the [GitHub repository](https://github.com/chrisliebert/rust-genbind/tree/master/examples) (Cargo does not include them in the crates.io package):
+
+- [examples/library](https://github.com/chrisliebert/rust-genbind/tree/master/examples/library) — a small `cdylib`/`staticlib` with a LuaJIT script (`cargo build` / `cargo test`, or `luajit example_luajitffi.lua`)
+- [examples/cmake_C_example](https://github.com/chrisliebert/rust-genbind/tree/master/examples/cmake_C_example) — a CMake C project that links the library (`cargo test` in that directory)
+
+## Known limitations
+
+`genbind` only walks syntax, so the following are out of scope or only partially handled:
+
+- `#[cfg(…)]` other than `#[cfg(test)]` is not evaluated, and there is no way to pass target/feature flags; both `#[cfg(target_os = "windows")]` and `#[cfg(target_os = "linux")]` items are emitted. `#[cfg(test)]` items are skipped. `cfg` is not translated to C preprocessor directives.
+- Macros are not expanded, so macro-generated items do not appear.
+- Types from external crates, and unrecognized types (including `u128`), become `void*`. A pointer to an unrecognized type is also `void*`, never `void**`.
+- `impl` methods, `#[export_name]`, and `#[no_mangle]` statics are not emitted.
+- `#[repr(transparent)]`, generics, enums with fields, and non-opaque tuple structs are skipped (with a warning when a `#[repr(C)]` type cannot be emitted).
+- Two enums that share a variant name produce a C redefinition error.
+- Identifiers that are C or C++ keywords are not renamed.
+- `libc::int8_t` through `uint64_t` map to `char`/`short`/`int`/`long` for compatibility with older tests (`long` is 32-bit on Windows). Prefer `i8`…`u64` or `c_*` types in new code.
+- `__attribute__` requires a GCC/Clang-compatible C compiler. MSVC will not compile those headers. LuaJIT, cffi, and SWIG need `--raw`, and cffi/SWIG also need `__attribute__` lines stripped.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/chrisliebert/rust-genbind/blob/master/LICENSE).
