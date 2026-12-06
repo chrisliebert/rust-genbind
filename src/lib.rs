@@ -4,9 +4,11 @@
 //! functions and `#[repr(C)]` types.
 //!
 //! `genbind` parses Rust source files (including inline and external `mod`
-//! declarations) with `syn` and emits plain C declarations without `#include`
-//! or `#ifndef` lines, so the output works in C, SWIG, and LuaJIT's
-//! `ffi.cdef`.
+//! declarations) with `syn` and emits C declarations. By default the header
+//! is self-contained: it has an include guard, the standard `#include`s its
+//! declarations need, and an `extern "C"` block for C++. Raw mode
+//! ([`HeaderOptions::raw`], or `--raw` on the command line) emits only the
+//! declarations, with no preprocessor lines, for LuaJIT's `ffi.cdef`.
 //!
 //! From `build.rs`:
 //!
@@ -53,9 +55,10 @@
 //! let _ = fs::remove_dir_all(&dir);
 //! ```
 //!
-//! If your C code isn't using C23 and your API uses `bool` or `usize`/`isize`,
-//! include `<stdbool.h>` and `<stddef.h>` before the generated header. Rust
-//! `char` maps to `uint32_t`, which needs `<stdint.h>`.
+//! [`try_get_c_declarations`] and raw-mode headers contain no `#include`
+//! lines: if your API uses `bool`, `usize`/`isize`, or Rust `char` (mapped to
+//! `uint32_t`), include `<stdbool.h>`, `<stddef.h>`, or `<stdint.h>` first
+//! (pre-C23).
 //!
 //! Only functions with a C-callable ABI (`extern "C"`, `extern "system"`, and
 //! their `-unwind` variants) are emitted; a Rust-ABI `#[no_mangle] pub fn` is
@@ -80,6 +83,9 @@ use syn::{
 
 const MAX_TYPE_ALIAS_DEPTH: usize = 32;
 const MAX_USE_RESOLUTION_DEPTH: usize = 16;
+/// Recursion guard for [`Resolver::lookup`]; cycles are cut by a visited set,
+/// so this only bounds stack depth for very long re-export chains.
+const MAX_LOOKUP_DEPTH: usize = 512;
 
 /// Errors returned while reading, parsing, or writing C declarations.
 #[derive(Debug)]
@@ -105,6 +111,14 @@ pub enum Error {
         /// Directory searched for `<module>.rs` or `<module>/mod.rs`.
         search_dir: PathBuf,
     },
+    /// The output path is the input file or one of its parsed module files;
+    /// writing the header would destroy the Rust source, so nothing is written.
+    OutputIsSource {
+        /// Requested output path.
+        output: PathBuf,
+        /// Rust source file the output path refers to.
+        source_file: PathBuf,
+    },
 }
 
 impl fmt::Display for Error {
@@ -121,6 +135,15 @@ impl fmt::Display for Error {
                 "Unable to find module file for `mod {module};` in {}",
                 search_dir.display()
             ),
+            Error::OutputIsSource {
+                output,
+                source_file,
+            } => write!(
+                f,
+                "Refusing to write {}: it is the Rust source file {}; choose a different output path",
+                output.display(),
+                source_file.display()
+            ),
         }
     }
 }
@@ -130,7 +153,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io { source, .. } => Some(source),
             Error::Parse { source, .. } => Some(source),
-            Error::MissingModule { .. } => None,
+            Error::MissingModule { .. } | Error::OutputIsSource { .. } => None,
         }
     }
 }
@@ -166,6 +189,9 @@ struct TypeContext<'a> {
     local_types: &'a HashSet<String>,
     /// Local types referenced behind a pointer (need a forward declaration).
     used_local_opaque: &'a RefCell<Vec<String>>,
+    /// Alignment helper structs needed by zero-length arrays, as
+    /// `(name, typedef)` in first-use order (see [`zero_len_array_align`]).
+    align_helpers: &'a RefCell<Vec<(String, String)>>,
 }
 
 /// Candidate `(module, name)` keys for a path. Paths are normalized to
@@ -760,12 +786,51 @@ fn zero_len_array_align(ty: &Type, ctx: &TypeContext<'_>) -> Option<ZeroLenAlign
     let elem = zero_sized_array_elem(ty, ctx)?;
     Some(match type_align(elem, ctx, 0) {
         Some(1) => ZeroLenAlign::None,
-        Some(n) => ZeroLenAlign::Req(AlignReq::Bytes(n)),
+        // Scalars and pointers: never bake a host-specific number (u64/f64
+        // are 4-aligned on i686 Linux but 8-aligned elsewhere). Rust uses the
+        // target C ABI's *member* alignment, which is what `__alignof__` of a
+        // struct wrapping the type yields on every target; plain
+        // `__alignof__(long long)` returns the *preferred* alignment (8 on
+        // i686), and `_Alignof` is neither C99 nor C++.
+        Some(_) => match type_to_c(elem, ctx, false, false) {
+            Some(c) => ZeroLenAlign::Req(AlignReq::AlignOf(align_helper(&c, ctx))),
+            None => ZeroLenAlign::Unsupported,
+        },
         None => match type_to_c(elem, ctx, false, false) {
             Some(c) => ZeroLenAlign::Req(AlignReq::AlignOf(c)),
             None => ZeroLenAlign::Unsupported,
         },
     })
+}
+
+/// Name of a helper struct `typedef struct genbind_align_T { T x; } genbind_align_T;`
+/// used as `__alignof__(genbind_align_T)`; registers its typedef on first use.
+/// All data and function pointers share one helper since they have the same
+/// alignment on every supported target.
+fn align_helper(c_type: &str, ctx: &TypeContext<'_>) -> String {
+    let is_pointer = c_type.trim_end().ends_with('*') || c_type.contains("(*");
+    let (suffix, field) = if is_pointer {
+        ("ptr".to_string(), "void* x".to_string())
+    } else {
+        let mut suffix = String::new();
+        for ch in c_type.trim().chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                suffix.push(ch);
+            } else if !suffix.ends_with('_') {
+                suffix.push('_');
+            }
+        }
+        (suffix.trim_matches('_').to_string(), format!("{c_type} x"))
+    };
+    let name = format!("genbind_align_{suffix}");
+    let mut helpers = ctx.align_helpers.borrow_mut();
+    if !helpers.iter().any(|(n, _)| n == &name) {
+        helpers.push((
+            name.clone(),
+            format!("typedef struct {name} {{ {field}; }} {name};"),
+        ));
+    }
+    name
 }
 
 /// For an array type with any zero-length dimension (`[T; 0]`, `[[T; 0]; 4]`),
@@ -1561,6 +1626,7 @@ fn order_repr_c_items<'a>(
     let defined_types = HashSet::new();
     let no_types = HashSet::new();
     let no_used = RefCell::new(Vec::new());
+    let no_helpers = RefCell::new(Vec::new());
     let mut hard_in_degree = vec![0usize; n];
     let mut hard_dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut soft_deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
@@ -1576,6 +1642,7 @@ fn order_repr_c_items<'a>(
             opaque_types: &no_types,
             local_types: &no_types,
             used_local_opaque: &no_used,
+            align_helpers: &no_helpers,
         };
         let deps = item.item.deps(&ctx);
         let mut seen_hard = HashSet::new();
@@ -1893,7 +1960,7 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
     Some(format!("extern void {fn_declarator};"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Namespace {
     /// Type aliases (`type X = ...;`).
     Type,
@@ -1918,7 +1985,17 @@ struct ModuleScope {
 struct Resolver {
     scopes: HashMap<String, ModuleScope>,
     modules: HashSet<String>,
+    /// Every alias/const name defined anywhere plus every local name bound by
+    /// an explicit `use`. A bare name outside this set (`u8`, `Vec`, a struct
+    /// name, ...) can never resolve, so lookups for it return immediately.
+    known_names: HashSet<String>,
+    /// Memoized [`Resolver::resolve_path`] results.
+    cache: RefCell<HashMap<PathKey, Option<(String, String)>>>,
 }
+
+type LookupKey = (String, String, Namespace);
+/// `(module, path segments, namespace)` key for [`Resolver::resolve_path`].
+type PathKey = (String, Vec<String>, Namespace);
 
 fn parent_module(module: &str) -> Option<String> {
     if module.is_empty() {
@@ -2015,7 +2092,18 @@ impl Resolver {
                 _ => {}
             }
         }
-        Self { scopes, modules }
+        let mut known_names = HashSet::new();
+        for scope in scopes.values() {
+            known_names.extend(scope.aliases.iter().cloned());
+            known_names.extend(scope.consts.iter().cloned());
+            known_names.extend(scope.imports.iter().map(|(local, _)| local.clone()));
+        }
+        Self {
+            scopes,
+            modules,
+            known_names,
+            cache: RefCell::new(HashMap::new()),
+        }
     }
 
     fn import_target(&self, module: &str, name: &str) -> Option<&Vec<String>> {
@@ -2072,14 +2160,29 @@ impl Resolver {
 
     /// Finds the `(module, name)` that defines `name` as seen from `module`,
     /// following explicit (possibly renamed) and glob imports, including re-exports.
-    fn lookup(
+    ///
+    /// Precedence matches Rust: a local definition beats an explicit `use`,
+    /// which beats glob imports (searched in source order). Each
+    /// `(module, name, namespace)` is explored at most once per query, so
+    /// mutually glob-importing modules (`pub use m::*;` + `use super::*;`) stay
+    /// linear instead of exploring every path through the glob graph.
+    fn lookup(&self, module: &str, name: &str, ns: Namespace) -> Option<(String, String)> {
+        if !self.known_names.contains(name) {
+            return None;
+        }
+        let mut visited: HashSet<LookupKey> = HashSet::new();
+        self.lookup_inner(module, name, ns, &mut visited, 0)
+    }
+
+    fn lookup_inner(
         &self,
         module: &str,
         name: &str,
         ns: Namespace,
+        visited: &mut HashSet<LookupKey>,
         depth: usize,
     ) -> Option<(String, String)> {
-        if depth > MAX_USE_RESOLUTION_DEPTH {
+        if depth > MAX_LOOKUP_DEPTH || !visited.insert((module.to_string(), name.to_string(), ns)) {
             return None;
         }
         let scope = self.scopes.get(module)?;
@@ -2098,17 +2201,17 @@ impl Resolver {
                 continue;
             }
             if let Some((last, prefix)) = target.split_last() {
-                if let Some(m) = self.resolve_module(module, prefix, depth + 1) {
-                    if let Some(found) = self.lookup(&m, last, ns, depth + 1) {
+                if let Some(m) = self.resolve_module(module, prefix, 0) {
+                    if let Some(found) = self.lookup_inner(&m, last, ns, visited, depth + 1) {
                         return Some(found);
                     }
                 }
             }
         }
         for glob in &scope.globs {
-            if let Some(m) = self.resolve_module(module, glob, depth + 1) {
+            if let Some(m) = self.resolve_module(module, glob, 0) {
                 if m != module {
-                    if let Some(found) = self.lookup(&m, name, ns, depth + 1) {
+                    if let Some(found) = self.lookup_inner(&m, name, ns, visited, depth + 1) {
                         return Some(found);
                     }
                 }
@@ -2123,9 +2226,24 @@ impl Resolver {
         segs: &[String],
         ns: Namespace,
     ) -> Option<(String, String)> {
+        let key = (module.to_string(), segs.to_vec(), ns);
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let result = self.resolve_path_uncached(module, segs, ns);
+        self.cache.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn resolve_path_uncached(
+        &self,
+        module: &str,
+        segs: &[String],
+        ns: Namespace,
+    ) -> Option<(String, String)> {
         let (last, prefix) = segs.split_last()?;
         if prefix.is_empty() {
-            if let Some(found) = self.lookup(module, last, ns, 0) {
+            if let Some(found) = self.lookup(module, last, ns) {
                 return Some(found);
             }
             let shadowed = ns == Namespace::Type
@@ -2137,10 +2255,10 @@ impl Resolver {
                 return None;
             }
             // Fall back to the crate root.
-            return self.lookup("", last, ns, 0);
+            return self.lookup("", last, ns);
         }
         let m = self.resolve_module(module, prefix, 0)?;
-        self.lookup(&m, last, ns, 0)
+        self.lookup(&m, last, ns)
     }
 }
 
@@ -2234,9 +2352,16 @@ fn normalize_item_paths(items: &mut [CollectedItem]) {
 /// let _ = fs::remove_dir_all(&dir);
 /// ```
 pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
+    collect_c_declarations(input_src).map(|(decls, _)| decls)
+}
+
+/// Declarations plus the canonical paths of every source file that was parsed.
+fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
     let mut visited = HashSet::new();
     let mut all_items = Vec::new();
     collect_items_from_file(input_src, true, "", &mut visited, &mut all_items)?;
+    let mut source_files: Vec<PathBuf> = visited.into_iter().collect();
+    source_files.sort();
     normalize_item_paths(&mut all_items);
 
     let mut known_types = HashMap::new();
@@ -2315,6 +2440,7 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
     let mut defined_types = HashSet::new();
     let mut opaque_types: HashSet<String> = HashSet::new();
     let used_local_opaque = RefCell::new(Vec::new());
+    let align_helpers = RefCell::new(Vec::new());
     let mut c_declarations = Vec::new();
 
     for scoped in order_repr_c_items(repr_c_items, &known_types, &type_aliases, &const_exprs) {
@@ -2329,6 +2455,7 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
             opaque_types: &opaque_types,
             local_types: &local_types,
             used_local_opaque: &used_local_opaque,
+            align_helpers: &align_helpers,
         };
         let decl = match scoped.item {
             ReprCItem::Enum(it) => format_enum_declaration(it, &ctx),
@@ -2359,6 +2486,7 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
             opaque_types: &opaque_types,
             local_types: &local_types,
             used_local_opaque: &used_local_opaque,
+            align_helpers: &align_helpers,
         };
         if let Some(d) = format_fn_declaration(fn_item, &ctx) {
             c_declarations.push(d);
@@ -2378,8 +2506,16 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
     if !forward.is_empty() {
         c_declarations.splice(0..0, forward);
     }
+    let helpers: Vec<String> = align_helpers
+        .into_inner()
+        .into_iter()
+        .map(|(_, decl)| decl)
+        .collect();
+    if !helpers.is_empty() {
+        c_declarations.splice(0..0, helpers);
+    }
 
-    Ok(c_declarations)
+    Ok((c_declarations, source_files))
 }
 
 /// Convenience wrapper around [`try_get_c_declarations`] that panics on error.
@@ -2394,12 +2530,151 @@ pub fn get_c_declarations(input_src: &Path) -> Vec<String> {
     try_get_c_declarations(input_src).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Generates C declarations from `input_path` and writes them to `output_path`.
+/// Options controlling how [`try_write_c_header_with_options`] wraps the declarations.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct HeaderOptions {
+    /// Emit only the declarations: no include guard, no `#include` lines, and
+    /// no `extern "C"` wrapper. Use this for consumers that can't handle
+    /// preprocessor directives, such as LuaJIT's `ffi.cdef`.
+    pub raw: bool,
+}
+
+impl HeaderOptions {
+    /// Default options: a self-contained C/C++ header.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`HeaderOptions::raw`].
+    #[must_use]
+    pub fn raw(mut self, raw: bool) -> Self {
+        self.raw = raw;
+        self
+    }
+}
+
+/// Include guard macro for `output_path`: `GENBIND_` followed by the file
+/// name upper-cased, with every character that isn't an ASCII letter or digit
+/// replaced by `_` (e.g. `my-lib.h` → `GENBIND_MY_LIB_H`).
+fn include_guard_name(output_path: &Path) -> String {
+    let file_name = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut guard = String::from("GENBIND_");
+    for ch in file_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            guard.push(ch.to_ascii_uppercase());
+        } else {
+            guard.push('_');
+        }
+    }
+    if guard.len() == "GENBIND_".len() {
+        guard.push_str("HEADER_H");
+    }
+    guard
+}
+
+/// Standard headers that declare types used by `declarations`.
+fn required_includes(declarations: &[String]) -> Vec<&'static str> {
+    let mut idents = HashSet::new();
+    for decl in declarations {
+        idents.extend(
+            decl.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|t| !t.is_empty()),
+        );
+    }
+    let uses_stdint = idents.iter().any(|t| {
+        matches!(
+            *t,
+            "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+                | "intptr_t"
+                | "uintptr_t"
+        )
+    });
+    let mut includes = Vec::new();
+    if idents.contains("bool") {
+        includes.push("stdbool.h");
+    }
+    if idents.contains("size_t") || idents.contains("ptrdiff_t") {
+        includes.push("stddef.h");
+    }
+    if uses_stdint {
+        includes.push("stdint.h");
+    }
+    includes
+}
+
+/// Renders the header text for `declarations` (see [`HeaderOptions`]).
+fn render_c_header(declarations: &[String], output_path: &Path, options: &HeaderOptions) -> String {
+    let mut body = String::new();
+    for decl in declarations {
+        body.push_str(decl);
+        body.push('\n');
+    }
+    if options.raw {
+        return body;
+    }
+    let guard = include_guard_name(output_path);
+    let mut out = format!("#ifndef {guard}\n#define {guard}\n\n");
+    let includes = required_includes(declarations);
+    for include in &includes {
+        out.push_str(&format!("#include <{include}>\n"));
+    }
+    if !includes.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    out.push_str(&body);
+    if !body.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("#ifdef __cplusplus\n}\n#endif\n\n");
+    out.push_str(&format!("#endif /* {guard} */\n"));
+    out
+}
+
+/// True if `a` and `b` name the same existing file (following symlinks; on
+/// Unix this compares device and inode, so hard links are detected too).
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+/// Generates a C header from `input_path` and writes it to `output_path`.
+///
+/// The header has an include guard derived from the output file name, the
+/// `#include`s its declarations need (`<stdbool.h>`, `<stddef.h>`,
+/// `<stdint.h>`), and an `extern "C"` block for C++. Use
+/// [`try_write_c_header_with_options`] with [`HeaderOptions::raw`] for bare
+/// declarations (LuaJIT `ffi.cdef`).
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if reading/parsing `input_path` fails or if writing to
-/// `output_path` fails.
+/// Returns [`Error`] if reading/parsing `input_path` fails, if `output_path`
+/// is one of the parsed Rust source files ([`Error::OutputIsSource`]; nothing
+/// is written), or if writing to `output_path` fails.
 ///
 /// # Example
 ///
@@ -2414,29 +2689,69 @@ pub fn get_c_declarations(input_src: &Path) -> Vec<String> {
 ///
 /// genbind::try_write_c_header(&src, &header).unwrap();
 /// let content = fs::read_to_string(&header).unwrap();
-/// assert_eq!(content.trim(), "extern void hello(void);");
+/// assert!(content.starts_with("#ifndef GENBIND_OUT_H\n#define GENBIND_OUT_H\n"));
+/// assert!(content.contains("extern void hello(void);"));
 ///
 /// let _ = fs::remove_dir_all(&dir);
 /// ```
 pub fn try_write_c_header(input_path: &Path, output_path: &Path) -> Result<(), Error> {
-    let declarations = try_get_c_declarations(input_path)?;
+    try_write_c_header_with_options(input_path, output_path, &HeaderOptions::default())
+}
+
+/// Like [`try_write_c_header`], with [`HeaderOptions`].
+///
+/// # Errors
+///
+/// Same as [`try_write_c_header`].
+///
+/// # Example
+///
+/// ```
+/// use std::fs;
+/// use genbind::HeaderOptions;
+///
+/// let dir = std::env::temp_dir().join("genbind_doctest_try_write_raw");
+/// fs::create_dir_all(&dir).unwrap();
+/// let src = dir.join("lib.rs");
+/// let header = dir.join("out.h");
+/// fs::write(&src, "#[unsafe(no_mangle)] pub extern \"C\" fn hello() {}").unwrap();
+///
+/// genbind::try_write_c_header_with_options(&src, &header, &HeaderOptions::new().raw(true))
+///     .unwrap();
+/// let content = fs::read_to_string(&header).unwrap();
+/// assert_eq!(content, "extern void hello(void);\n");
+///
+/// let _ = fs::remove_dir_all(&dir);
+/// ```
+pub fn try_write_c_header_with_options(
+    input_path: &Path,
+    output_path: &Path,
+    options: &HeaderOptions,
+) -> Result<(), Error> {
+    let (declarations, source_files) = collect_c_declarations(input_path)?;
+    // Check before creating (and truncating) the output file.
+    for source_file in std::iter::once(input_path).chain(source_files.iter().map(PathBuf::as_path))
+    {
+        if is_same_file(source_file, output_path) {
+            return Err(Error::OutputIsSource {
+                output: output_path.to_path_buf(),
+                source_file: source_file.to_path_buf(),
+            });
+        }
+    }
+    let text = render_c_header(&declarations, output_path, options);
     let out_file = File::create(output_path).map_err(|source| Error::Io {
         path: output_path.to_path_buf(),
         source,
     })?;
     let mut writer = BufWriter::new(out_file);
-
-    for c_declaration in declarations {
-        writeln!(writer, "{c_declaration}").map_err(|source| Error::Io {
+    writer
+        .write_all(text.as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(|source| Error::Io {
             path: output_path.to_path_buf(),
             source,
-        })?;
-    }
-
-    writer.flush().map_err(|source| Error::Io {
-        path: output_path.to_path_buf(),
-        source,
-    })
+        })
 }
 
 /// Convenience wrapper around [`try_write_c_header`] that panics on error.
@@ -2449,6 +2764,19 @@ pub fn write_c_header(input_path: &Path, output_path: &Path) {
         panic!("{} does not exist", input_path.display());
     }
     try_write_c_header(input_path, output_path).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Convenience wrapper around [`try_write_c_header_with_options`] that panics on error.
+///
+/// # Panics
+///
+/// Panics if `input_path` does not exist or reading/writing fails.
+pub fn write_c_header_with_options(input_path: &Path, output_path: &Path, options: &HeaderOptions) {
+    if !input_path.exists() {
+        panic!("{} does not exist", input_path.display());
+    }
+    try_write_c_header_with_options(input_path, output_path, options)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[cfg(test)]
@@ -3262,7 +3590,7 @@ pub struct BBuf {
         );
         assert!(
             decls.contains(&String::from(
-                "typedef struct AlignPad { unsigned char a; unsigned char b __attribute__((aligned(8))); } AlignPad;"
+                "typedef struct AlignPad { unsigned char a; unsigned char b __attribute__((aligned(__alignof__(genbind_align_unsigned_long_long)))); } AlignPad;"
             )),
             "{decls:?}"
         );
@@ -3553,15 +3881,15 @@ use crate::other::Chained;
         );
         assert_has(
             &decls,
-            "typedef struct Mid { unsigned char a; unsigned char b __attribute__((aligned(8))); } Mid;",
+            "typedef struct Mid { unsigned char a; unsigned char b __attribute__((aligned(__alignof__(genbind_align_unsigned_long_long)))); } Mid;",
         );
         assert_has(
             &decls,
-            "typedef struct __attribute__((aligned(4))) Tail { unsigned char a; unsigned short b; } Tail;",
+            "typedef struct __attribute__((aligned(__alignof__(genbind_align_unsigned_int)))) Tail { unsigned char a; unsigned short b; } Tail;",
         );
         assert_has(
             &decls,
-            "typedef struct __attribute__((aligned(16))) TailAligned { unsigned char a; } TailAligned;",
+            "typedef struct __attribute__((aligned(16 > __alignof__(genbind_align_unsigned_long_long) ? 16 : __alignof__(genbind_align_unsigned_long_long)))) TailAligned { unsigned char a; } TailAligned;",
         );
         assert_has(
             &decls,
@@ -3569,7 +3897,7 @@ use crate::other::Chained;
         );
         assert_has(
             &decls,
-            "typedef union __attribute__((aligned(4))) U { unsigned char a; } U;",
+            "typedef union __attribute__((aligned(__alignof__(genbind_align_unsigned_int)))) U { unsigned char a; } U;",
         );
         assert_has(
             &decls,
@@ -3577,7 +3905,7 @@ use crate::other::Chained;
         );
         assert_has(
             &decls,
-            "typedef struct TwoInARow { unsigned char a; unsigned char b[3] __attribute__((aligned(8))); } TwoInARow;",
+            "typedef struct TwoInARow { unsigned char a; unsigned char b[3] __attribute__((aligned(__alignof__(genbind_align_unsigned_short) > __alignof__(genbind_align_unsigned_long_long) ? __alignof__(genbind_align_unsigned_short) : __alignof__(genbind_align_unsigned_long_long)))); } TwoInARow;",
         );
         assert_has(
             &decls,
@@ -3585,7 +3913,7 @@ use crate::other::Chained;
         );
         assert_has(
             &decls,
-            "typedef struct InnerZero { unsigned char a; unsigned char b __attribute__((aligned(4))); } InnerZero;",
+            "typedef struct InnerZero { unsigned char a; unsigned char b __attribute__((aligned(__alignof__(genbind_align_unsigned_int)))); } InnerZero;",
         );
         assert_has(&decls, "typedef struct OnlyZla OnlyZla;");
         assert!(!decls.iter().any(|d| d.contains("[0]")), "{decls:#?}");
@@ -3683,7 +4011,7 @@ use core::ffi::c_char;
         );
         assert_has(
             &decls,
-            "typedef struct CharZla { unsigned char a; unsigned char b __attribute__((aligned(4))); } CharZla;",
+            "typedef struct CharZla { unsigned char a; unsigned char b __attribute__((aligned(__alignof__(genbind_align_uint32_t)))); } CharZla;",
         );
         assert_has(&decls, "extern uint32_t next_char(uint32_t c);");
     }
@@ -3771,5 +4099,220 @@ pub struct Gen<T>(T);
         assert_has(&decls, "extern void (*get_cb(void))(void);");
         assert_has(&decls, "extern void log(const unsigned char* fmt, ...);");
         assert!(!decls.iter().any(|d| d.contains("()")), "{decls:#?}");
+    }
+
+    // N1: glob imports between many modules used to make name lookup
+    // exponential (minutes on real crates). Must finish quickly and still
+    // resolve through globs with Rust's precedence rules.
+    #[test]
+    fn glob_heavy_crates_resolve_quickly() {
+        let mut src = String::new();
+        for i in 0..10 {
+            src.push_str(&format!("pub use m{i}::*;\n"));
+        }
+        for i in 0..10 {
+            src.push_str(&format!(
+                "pub mod m{i} {{ use super::*; pub type T{i} = u64; pub const N{i}: usize = {}; \
+                 #[repr(C)] pub struct S{i} {{ pub a: u8, pub b: [u32; N{i}], pub c: T{i} }} }}\n",
+                i + 1
+            ));
+        }
+        // Six modules all glob-importing each other (a glob cycle).
+        for i in 0..6 {
+            src.push_str(&format!("pub mod c{i} {{ "));
+            for j in 0..6 {
+                if j != i {
+                    src.push_str(&format!("pub use crate::c{j}::*; "));
+                }
+            }
+            src.push_str(&format!(
+                "pub const K{i}: usize = {}; #[repr(C)] pub struct G{i} {{ pub v: [u8; K{}] }} }}\n",
+                i + 2,
+                (i + 1) % 6
+            ));
+        }
+        // Explicit import beats glob; local beats both.
+        src.push_str(
+            "pub mod pa { pub const LEN: usize = 2; }\n\
+             pub mod pb { pub const LEN: usize = 3; }\n\
+             pub mod shadow { use crate::pa::*; use crate::pb::LEN; \
+             #[repr(C)] pub struct E { pub v: [u8; LEN] } }\n\
+             pub mod local { use crate::pa::*; const LEN: usize = 5; \
+             #[repr(C)] pub struct L { pub v: [u8; LEN] } }\n",
+        );
+        let dir = TempDir::new("glob_heavy");
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, &src).unwrap();
+
+        let start = std::time::Instant::now();
+        let decls = try_get_c_declarations(&path).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "took {elapsed:?}"
+        );
+
+        let has = |s: &str| assert!(decls.iter().any(|d| d == s), "missing {s}\n{decls:#?}");
+        has("typedef struct S0 { unsigned char a; unsigned int b[1]; unsigned long long c; } S0;");
+        has("typedef struct S9 { unsigned char a; unsigned int b[10]; unsigned long long c; } S9;");
+        has("typedef struct G0 { unsigned char v[3]; } G0;");
+        has("typedef struct G5 { unsigned char v[2]; } G5;");
+        has("typedef struct E { unsigned char v[3]; } E;");
+        has("typedef struct L { unsigned char v[5]; } L;");
+    }
+
+    // N2: zero-length-array alignment must not bake in a host number; u64 is
+    // 4-aligned on i686 Linux. A helper struct gives the ABI member alignment.
+    #[test]
+    fn zero_len_array_alignment_uses_helper_structs() {
+        let dir = TempDir::new("zla_helper");
+        let path = dir.path().join("lib.rs");
+        std::fs::write(
+            &path,
+            "#[repr(C)] pub struct A { pub a: u8, pub z: [u64; 0], pub b: u8 }\n\
+             #[repr(C)] pub struct B { pub a: u8, pub z: [f64; 0], pub y: [u64; 0], pub b: u8 }\n\
+             #[repr(C)] pub struct P { pub a: u8, pub z: [*const u8; 0], pub w: [Option<extern \"C\" fn()>; 0], pub b: u8 }\n\
+             #[repr(C)] pub struct Q { pub a: u8, pub z: [A; 0], pub b: u8 }\n\
+             #[repr(C)] pub struct R { pub a: u8, pub z: [u8; 0], pub b: u8 }\n",
+        )
+        .unwrap();
+        let decls = try_get_c_declarations(&path).unwrap();
+        let joined = decls.join("\n");
+        assert_eq!(
+            decls[0],
+            "typedef struct genbind_align_unsigned_long_long { unsigned long long x; } genbind_align_unsigned_long_long;"
+        );
+        assert_eq!(
+            joined
+                .matches("typedef struct genbind_align_unsigned_long_long ")
+                .count(),
+            1,
+            "{joined}"
+        );
+        assert!(
+            joined.contains(
+                "typedef struct genbind_align_double { double x; } genbind_align_double;"
+            )
+        );
+        assert!(
+            joined.contains("typedef struct genbind_align_ptr { void* x; } genbind_align_ptr;")
+        );
+        assert!(joined.contains(
+            "typedef struct A { unsigned char a; unsigned char b __attribute__((aligned(__alignof__(genbind_align_unsigned_long_long)))); } A;"
+        ), "{joined}");
+        assert!(joined.contains("aligned(__alignof__(A))"), "{joined}");
+        assert!(
+            joined.contains("typedef struct R { unsigned char a; unsigned char b; } R;"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("aligned(8)") && !joined.contains("aligned(4)"),
+            "{joined}"
+        );
+        assert!(!joined.contains("[0]"), "{joined}");
+    }
+
+    #[test]
+    fn include_guard_names_are_sanitized() {
+        use crate::include_guard_name;
+        assert_eq!(
+            include_guard_name(Path::new("example.h")),
+            "GENBIND_EXAMPLE_H"
+        );
+        assert_eq!(
+            include_guard_name(Path::new("out/dir/my-lib.v2.hpp")),
+            "GENBIND_MY_LIB_V2_HPP"
+        );
+        assert_eq!(include_guard_name(Path::new("1x é.h")), "GENBIND_1X___H");
+        assert_eq!(include_guard_name(Path::new("")), "GENBIND_HEADER_H");
+    }
+
+    #[test]
+    fn default_header_is_guarded_and_raw_header_is_bare() {
+        use crate::{HeaderOptions, try_write_c_header_with_options};
+        let dir = TempDir::new("guard_raw");
+        let src = dir.path().join("lib.rs");
+        std::fs::write(
+            &src,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn f(a: bool, n: usize, c: char) -> i32 { 0 }\n",
+        )
+        .unwrap();
+        let guarded = dir.path().join("my-api.h");
+        try_write_c_header(&src, &guarded).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&guarded).unwrap(),
+            "#ifndef GENBIND_MY_API_H\n#define GENBIND_MY_API_H\n\n\
+             #include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n\
+             #ifdef __cplusplus\nextern \"C\" {\n#endif\n\n\
+             extern int f(bool a, size_t n, uint32_t c);\n\n\
+             #ifdef __cplusplus\n}\n#endif\n\n#endif /* GENBIND_MY_API_H */\n"
+        );
+        let raw = dir.path().join("raw.h");
+        try_write_c_header_with_options(&src, &raw, &HeaderOptions::new().raw(true)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&raw).unwrap(),
+            "extern int f(bool a, size_t n, uint32_t c);\n"
+        );
+
+        // No includes when nothing needs them; an empty crate is still a valid header.
+        std::fs::write(
+            &src,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn g(x: i32) {}\n",
+        )
+        .unwrap();
+        try_write_c_header(&src, &guarded).unwrap();
+        let text = std::fs::read_to_string(&guarded).unwrap();
+        assert!(!text.contains("#include"), "{text}");
+        std::fs::write(&src, "").unwrap();
+        try_write_c_header(&src, &guarded).unwrap();
+        let text = std::fs::read_to_string(&guarded).unwrap();
+        assert!(
+            text.starts_with("#ifndef GENBIND_MY_API_H\n")
+                && text.ends_with("#endif /* GENBIND_MY_API_H */\n")
+        );
+        try_write_c_header_with_options(&src, &raw, &HeaderOptions::new().raw(true)).unwrap();
+        assert_eq!(std::fs::read_to_string(&raw).unwrap(), "");
+    }
+
+    // U1: never truncate the Rust source when the output path points at it.
+    #[test]
+    fn refuses_to_overwrite_source_files() {
+        let dir = TempDir::new("same_file");
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(src_dir.join("m")).unwrap();
+        let lib = src_dir.join("lib.rs");
+        let lib_text = "mod m;\n#[unsafe(no_mangle)] pub extern \"C\" fn f() {}\n";
+        let module = src_dir.join("m").join("mod.rs");
+        let module_text = "#[repr(C)] pub struct K { pub a: u8 }\n";
+        std::fs::write(&lib, lib_text).unwrap();
+        std::fs::write(&module, module_text).unwrap();
+
+        let mut targets = vec![
+            lib.clone(),
+            src_dir.join(".").join("lib.rs"),
+            src_dir.join("m").join("..").join("lib.rs"),
+            module.clone(),
+        ];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.h");
+            std::os::unix::fs::symlink(&lib, &link).unwrap();
+            targets.push(link);
+            let hard = dir.path().join("hard.h");
+            std::fs::hard_link(&module, &hard).unwrap();
+            targets.push(hard);
+        }
+        for target in &targets {
+            match try_write_c_header(&lib, target) {
+                Err(Error::OutputIsSource { output, .. }) => assert_eq!(&output, target),
+                other => panic!(
+                    "expected OutputIsSource for {}, got {other:?}",
+                    target.display()
+                ),
+            }
+            assert_eq!(std::fs::read_to_string(&lib).unwrap(), lib_text);
+            assert_eq!(std::fs::read_to_string(&module).unwrap(), module_text);
+        }
+        try_write_c_header(&lib, &dir.path().join("ok.h")).unwrap();
     }
 }

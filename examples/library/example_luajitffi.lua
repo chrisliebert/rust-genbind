@@ -26,7 +26,18 @@ function load_wrapper()
 
   local wrapper
   local success
-  local shared_library = "target/debug/examplelib";
+  -- ffi.load only adds the platform prefix/extension for bare names, so
+  -- build the full file name for the cargo output path.
+  local target_dir = os.getenv("CARGO_TARGET_DIR") or "target"
+  local library_file
+  if ffi.os == "Windows" then
+    library_file = "examplelib.dll"
+  elseif ffi.os == "OSX" then
+    library_file = "libexamplelib.dylib"
+  else
+    library_file = "libexamplelib.so"
+  end
+  local shared_library = target_dir .. "/debug/" .. library_file
   success, wrapper = pcall(ffi.load, shared_library)
   if not success then
     -- If the shared library does not exist, try building it first

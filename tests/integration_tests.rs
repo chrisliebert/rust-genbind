@@ -494,3 +494,147 @@ fn regression_fixes_match_rust_layout_in_strict_c() {
         .try_compile("regression_layout_check")
         .unwrap_or_else(|e| panic!("layout check failed: {e}\n{header}\n{checks}"));
 }
+
+#[test]
+fn cli_raw_flag_and_same_file_refusal() {
+    let bin = env!("CARGO_BIN_EXE_genbind");
+    let dir = TempDir::new("cli_raw");
+    let src = dir.path().join("lib.rs");
+    let text = "#[unsafe(no_mangle)] pub extern \"C\" fn f(x: bool) {}\n";
+    fs::write(&src, text).unwrap();
+
+    let raw = dir.path().join("raw.h");
+    let res = Command::new(bin)
+        .arg("--raw")
+        .arg(&src)
+        .arg(&raw)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&raw).unwrap(),
+        "extern void f(bool x);\n"
+    );
+    let res = Command::new(bin)
+        .arg(&src)
+        .arg(&raw)
+        .arg("--raw")
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+
+    let guarded = dir.path().join("guarded.h");
+    let res = Command::new(bin).arg(&src).arg(&guarded).output().unwrap();
+    assert!(res.status.success());
+    let header = fs::read_to_string(&guarded).unwrap();
+    assert!(
+        header.starts_with("#ifndef GENBIND_GUARDED_H\n"),
+        "{header}"
+    );
+    assert!(header.contains("#include <stdbool.h>\n"), "{header}");
+    assert!(header.contains("extern \"C\" {"), "{header}");
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stderr).contains("--raw"));
+    let unknown = Command::new(bin)
+        .arg("--bogus")
+        .arg(&src)
+        .arg(&raw)
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option --bogus"));
+
+    for flags in [&[][..], &["--raw"][..]] {
+        let res = Command::new(bin)
+            .args(flags)
+            .arg(&src)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(!res.status.success());
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("Refusing to write"),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(fs::read_to_string(&src).unwrap(), text);
+    }
+}
+
+/// The default header must be includable twice and usable from C++ without a
+/// manual `extern "C"`, and from strict C99 without any prior `#include`s.
+#[test]
+fn default_header_works_in_c99_and_cxx() {
+    let dir = TempDir::new("cxx_header");
+    let src = dir.path().join("lib.rs");
+    fs::write(
+        &src,
+        "#[repr(C)] pub struct V { pub ok: bool, pub n: usize, pub c: char, pub z: [u64; 0], pub t: u8 }\n\
+         #[unsafe(no_mangle)] pub extern \"C\" fn rgcxx_link_probe(v: *const V) -> i32 { 0 }\n",
+    )
+    .unwrap();
+    let header_path = dir.path().join("api.h");
+    genbind::try_write_c_header(&src, &header_path).unwrap();
+
+    let host = host_triple();
+    let c_src = dir.path().join("use.c");
+    fs::write(
+        &c_src,
+        "#include \"api.h\"\n#include \"api.h\"\nint use_c(const V* v) { return rgcxx_link_probe(v) + (int)v->n; }\n",
+    )
+    .unwrap();
+    let cc_out = dir.path().join("cc_out");
+    fs::create_dir_all(&cc_out).unwrap();
+    let mut c_build = cc::Build::new();
+    c_build
+        .file(&c_src)
+        .include(dir.path())
+        .target(&host)
+        .host(&host)
+        .opt_level(0)
+        .out_dir(&cc_out)
+        .warnings_into_errors(true);
+    if c_build.get_compiler().is_like_msvc() {
+        return;
+    }
+    c_build
+        .flag("-std=c99")
+        .flag("-pedantic")
+        .flag("-Wall")
+        .try_compile("cxx_header_c_check")
+        .expect("default header failed C99 check");
+
+    // C++: define the declared function; with the extern "C" block it gets
+    // an unmangled symbol.
+    let cpp_src = dir.path().join("impl.cpp");
+    fs::write(
+        &cpp_src,
+        "#include \"api.h\"\n#include \"api.h\"\nint rgcxx_link_probe(const V* v) { return v->ok ? 1 : 0; }\n",
+    )
+    .unwrap();
+    let cpp_out = dir.path().join("cpp_out");
+    fs::create_dir_all(&cpp_out).unwrap();
+    let mut cpp_build = cc::Build::new();
+    cpp_build
+        .cpp(true)
+        .file(&cpp_src)
+        .include(dir.path())
+        .target(&host)
+        .host(&host)
+        .opt_level(0)
+        .out_dir(&cpp_out)
+        .cargo_metadata(false)
+        .warnings_into_errors(true);
+    let objects = cpp_build
+        .try_compile_intermediates()
+        .unwrap_or_else(|e| panic!("default header failed C++ check: {e}"));
+    let object = fs::read(&objects[0]).unwrap();
+    let contains = |needle: &[u8]| object.windows(needle.len()).any(|w| w == needle);
+    assert!(contains(b"rgcxx_link_probe"));
+    assert!(!contains(b"_Z16rgcxx_link_probe"), "symbol was C++-mangled");
+}
