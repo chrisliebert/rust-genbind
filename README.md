@@ -6,8 +6,6 @@ Generate C header declarations from Rust `#[repr(C)]` types and `#[no_mangle]` f
 
 `genbind` walks syntax with `syn`. It does not run `rustc` or expand macros, and it does not need a compiled crate. That makes it a good fit when your FFI is handwritten `#[repr(C)]` types and `#[no_mangle]` `extern "C"` functions, and you want either a self-contained C/C++ header or raw declarations for LuaJIT or Python's `cffi`.
 
-[cbindgen](https://github.com/mozilla/cbindgen) is more mature and more configurable. Prefer it if you need macro-generated items, types resolved from dependencies, `#[cfg]`/feature-accurate output, or extensive rename and layout options.
-
 ## Install
 
 Rust 1.85 or later (2024 edition).
