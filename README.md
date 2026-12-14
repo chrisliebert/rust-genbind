@@ -222,6 +222,8 @@ The example crates live in the [GitHub repository](https://github.com/chrisliebe
 
 ## Known limitations
 
+See also [BACKLOG.md](https://github.com/chrisliebert/rust-genbind/blob/master/BACKLOG.md) for the remaining work on these items.
+
 `genbind` only walks syntax, so the following are out of scope or only partially handled:
 
 - `#[cfg(…)]` other than `#[cfg(test)]` is not evaluated, and there is no way to pass target/feature flags; both `#[cfg(target_os = "windows")]` and `#[cfg(target_os = "linux")]` items are emitted. `#[cfg(test)]` items are skipped. `cfg` is not translated to C preprocessor directives.
