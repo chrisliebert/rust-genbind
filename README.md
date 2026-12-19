@@ -70,20 +70,24 @@ extern Point add_points(Point a, Point b);
 ## Command line
 
 ```text
-Usage: genbind [--raw | [--guard <NAME> | --pragma-once] [--include-std]] <input_source>.rs <output_header>.h
+Usage: genbind [--raw | [--guard <NAME> | --pragma-once] [--include-std]] [--exported-only] [--features <LIST>] [--cfg <SPEC>] <input_source>.rs <output_header>.h
        genbind [--help | --version]
 
 Options:
-  --raw            Emit only the declarations: no include guard, no #include
-                   lines, no extern "C" wrapper (for LuaJIT ffi.cdef / cffi)
-  --guard <NAME>   Use a custom #ifndef/#define include guard macro name
-  --pragma-once    Use #pragma once instead of an #ifndef include guard
-  --include-std    Always include <stdbool.h>, <stddef.h>, and <stdint.h>
-  -h, --help       Print this help
-  -V, --version    Print the version
+  --raw              Emit only the declarations: no include guard, no #include
+                     lines, no extern "C" wrapper (for LuaJIT ffi.cdef / cffi)
+  --guard <NAME>     Use a custom #ifndef/#define include guard macro name
+  --pragma-once      Use #pragma once instead of an #ifndef include guard
+  --include-std      Always include <stdbool.h>, <stddef.h>, and <stdint.h>
+  --exported-only    Only emit types transitively referenced by exported functions
+  --features <LIST>  Comma-separated Cargo features enabled for #[cfg(feature = ...)]
+                     (repeatable; unset features default to false)
+  --cfg <SPEC>       Enable a #[cfg(...)] flag: NAME or NAME=VALUE (repeatable)
+  -h, --help         Print this help
+  -V, --version      Print the version
 ```
 
-Flags may appear in any position (`genbind --raw lib.rs out.h` and `genbind lib.rs out.h --raw` are the same). `--help` prints the crate name, version, and description on stdout and the usage text above on stderr. `--version` prints `genbind 0.2.0` on stdout.
+Flags may appear in any position (`genbind --raw lib.rs out.h` and `genbind lib.rs out.h --raw` are the same). `--help` prints the crate name, version, and description on stdout and the usage text above on stderr. `--version` prints `genbind 0.2.2` on stdout.
 
 | Exit code | When |
 | --- | --- |
@@ -96,7 +100,7 @@ On success it prints `Reading source from …` and `Wrote …` to stdout. Warnin
 
 ## Library API
 
-`write_c_header` and `try_write_c_header` write a default (guarded) header. `write_c_header_with_options` and `try_write_c_header_with_options` take a `HeaderOptions` (`.raw(true)`, `.guard("MY_HEADER_H")`, `.pragma_once(true)`, `.include_std(true)`). `try_get_c_declarations` / `get_c_declarations` return the declaration lines without writing a file. `try_get_c_declarations_with_deps` and `try_write_c_header_with_deps` also return the sorted canonical paths of every parsed source file (including traversed `mod` files) for `cargo:rerun-if-changed=...`. The `write_*` functions panic on error; the `try_*` functions return `Result`.
+`write_c_header` and `try_write_c_header` write a default (guarded) header. `write_c_header_with_options` and `try_write_c_header_with_options` take a `HeaderOptions` (`.raw(true)`, `.guard("MY_HEADER_H")`, `.pragma_once(true)`, `.include_std(true)`, `.exported_only(true)`, `.features(["sqlite"])`, `.cfgs(["target_os=linux"])`). `try_get_c_declarations` / `get_c_declarations` and `try_get_c_declarations_with_options` return the declaration lines without writing a file. `try_get_c_declarations_with_deps`, `try_get_c_declarations_with_options_and_deps`, and `try_write_c_header_with_deps` also return the sorted canonical paths of every parsed source file (including traversed `mod` files) for `cargo:rerun-if-changed=...`. The `write_*` functions panic on error; the `try_*` functions return `Result`.
 
 ```rust
 use std::fs;
@@ -236,9 +240,9 @@ See also [BACKLOG.md](https://github.com/chrisliebert/rust-genbind/blob/master/B
 
 `genbind` only walks syntax, so the following are out of scope or only partially handled:
 
-- `#[cfg(…)]` other than `#[cfg(test)]` is not evaluated, and there is no way to pass target/feature flags; both `#[cfg(target_os = "windows")]` and `#[cfg(target_os = "linux")]` items are emitted. `#[cfg(test)]` items are skipped. `cfg` is not translated to C preprocessor directives.
+- `#[cfg(…)]` platform predicates are not translated to C preprocessor directives. `#[cfg(test)]` items are skipped, `#[cfg(feature = "…")]` is evaluated strictly (unset features are `false`, pass `--features` / `HeaderOptions::features` to enable), and `--cfg` / `HeaderOptions::cfgs` can pin custom or platform flags; unspecified non-feature flags remain kept.
 - Macros are not expanded, so macro-generated items do not appear.
-- Types from external crates, and unrecognized types (including `u128`), become `void*`. A pointer to an unrecognized type is also `void*`, never `void**`.
+- Types from external crates, and unrecognized types (including `u128`), cannot be laid out by value: a `#[repr(C)]` struct or union with an unknown by-value field is emitted as an opaque forward declaration with a warning instead of substituting `void*`. A pointer to an unrecognized type is `void*`, never `void**`.
 - `impl` methods and `#[no_mangle]` statics are not emitted.
 - `#[repr(transparent)]`, generics, enums with fields, and non-opaque tuple structs are skipped (with a warning when a `#[repr(C)]` type cannot be emitted).
 - Two enums that share a variant name produce a C redefinition error.

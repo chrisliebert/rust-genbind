@@ -6,18 +6,24 @@ use std::process;
 
 fn print_usage(program: &str) {
     eprintln!(
-        "Usage: {program} [--raw | [--guard <NAME> | --pragma-once] [--include-std]] <input_source>.rs <output_header>.h"
+        "Usage: {program} [--raw | [--guard <NAME> | --pragma-once] [--include-std]] [--exported-only] [--features <LIST>] [--cfg <SPEC>] <input_source>.rs <output_header>.h"
     );
     eprintln!("       {program} [--help | --version]");
     eprintln!();
     eprintln!("Options:");
-    eprintln!("  --raw            Emit only the declarations: no include guard, no #include");
-    eprintln!("                   lines, no extern \"C\" wrapper (for LuaJIT ffi.cdef / cffi)");
-    eprintln!("  --guard <NAME>   Use a custom #ifndef/#define include guard macro name");
-    eprintln!("  --pragma-once    Use #pragma once instead of an #ifndef include guard");
-    eprintln!("  --include-std    Always include <stdbool.h>, <stddef.h>, and <stdint.h>");
-    eprintln!("  -h, --help       Print this help");
-    eprintln!("  -V, --version    Print the version");
+    eprintln!("  --raw              Emit only the declarations: no include guard, no #include");
+    eprintln!("                     lines, no extern \"C\" wrapper (for LuaJIT ffi.cdef / cffi)");
+    eprintln!("  --guard <NAME>     Use a custom #ifndef/#define include guard macro name");
+    eprintln!("  --pragma-once      Use #pragma once instead of an #ifndef include guard");
+    eprintln!("  --include-std      Always include <stdbool.h>, <stddef.h>, and <stdint.h>");
+    eprintln!("  --exported-only    Only emit types transitively referenced by exported functions");
+    eprintln!(
+        "  --features <LIST>  Comma-separated Cargo features enabled for #[cfg(feature = ...)]"
+    );
+    eprintln!("                     (repeatable; unset features default to false)");
+    eprintln!("  --cfg <SPEC>       Enable a #[cfg(...)] flag: NAME or NAME=VALUE (repeatable)");
+    eprintln!("  -h, --help         Print this help");
+    eprintln!("  -V, --version      Print the version");
 }
 
 fn is_valid_guard_name(name: &str) -> bool {
@@ -27,6 +33,15 @@ fn is_valid_guard_name(name: &str) -> bool {
             chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
         }
         _ => false,
+    }
+}
+
+fn push_features(features: &mut Vec<String>, csv: &str) {
+    for part in csv.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            features.push(trimmed.to_string());
+        }
     }
 }
 
@@ -62,6 +77,9 @@ fn main() {
     let mut guard: Option<String> = None;
     let mut pragma_once = false;
     let mut include_std = false;
+    let mut exported_only = false;
+    let mut features: Vec<String> = Vec::new();
+    let mut cfgs: Vec<String> = Vec::new();
     let mut positional = Vec::new();
 
     let mut i = 1;
@@ -73,6 +91,36 @@ fn main() {
             pragma_once = true;
         } else if arg == "--include-std" {
             include_std = true;
+        } else if arg == "--exported-only" {
+            exported_only = true;
+        } else if arg == "--features" {
+            i += 1;
+            let Some(list) = args.get(i) else {
+                eprintln!("Error: --features requires a comma-separated feature list");
+                print_usage(program);
+                process::exit(1);
+            };
+            push_features(&mut features, list);
+        } else if let Some(list) = arg.strip_prefix("--features=") {
+            push_features(&mut features, list);
+        } else if arg == "--cfg" {
+            i += 1;
+            let Some(spec) = args.get(i) else {
+                eprintln!("Error: --cfg requires a NAME or NAME=VALUE spec");
+                print_usage(program);
+                process::exit(1);
+            };
+            if spec.trim().is_empty() {
+                eprintln!("Error: invalid empty --cfg spec");
+                process::exit(1);
+            }
+            cfgs.push(spec.clone());
+        } else if let Some(spec) = arg.strip_prefix("--cfg=") {
+            if spec.trim().is_empty() {
+                eprintln!("Error: invalid empty --cfg spec");
+                process::exit(1);
+            }
+            cfgs.push(spec.to_string());
         } else if arg == "--guard" {
             i += 1;
             let Some(name) = args.get(i) else {
@@ -125,7 +173,10 @@ fn main() {
     let mut options = genbind::HeaderOptions::new()
         .raw(raw)
         .pragma_once(pragma_once)
-        .include_std(include_std);
+        .include_std(include_std)
+        .exported_only(exported_only)
+        .features(features)
+        .cfgs(cfgs);
     if let Some(name) = guard {
         options = options.guard(name);
     }
