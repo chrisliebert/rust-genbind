@@ -2,7 +2,7 @@
 
 [package]
 name = "genbind"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.85"
 authors = ["chrisliebert <cbert745@gmail.com>"]

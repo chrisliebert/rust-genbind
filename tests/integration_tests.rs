@@ -787,7 +787,9 @@ fn cli_wrapper_flags_and_validation() {
         .unwrap();
     assert!(res.status.success());
     let content = fs::read_to_string(&pragma).unwrap();
-    assert!(content.starts_with("#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"));
+    assert!(content.starts_with(
+        "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"
+    ));
 
     // Both wrapper styles must compile when included twice.
     let c_src = dir.path().join("double_include.c");
@@ -979,4 +981,168 @@ int check_packet(const Packet* p) {
         .warnings_into_errors(true)
         .try_compile("fixed_enums_llp64_check")
         .expect("Generated api.h failed C compiler check");
+}
+
+#[test]
+fn cli_features_cfg_exported_only_and_unknown_by_value() {
+    let bin = env!("CARGO_BIN_EXE_genbind");
+    let dir = TempDir::new("cli_features_exported");
+    let src = dir.path().join("lib.rs");
+    let out = dir.path().join("out.h");
+
+    fs::write(
+        &src,
+        r#"
+#[repr(C)]
+pub struct InternalVertex {
+    pub x: f32,
+}
+
+#[repr(C)]
+pub struct Camera {
+    pub pos: glam::Vec3,
+    pub yaw: f64,
+}
+
+#[repr(C)]
+#[cfg(feature = "sqlite")]
+pub struct DBLoader {
+    pub id: i32,
+}
+
+#[cfg(feature = "sqlite")]
+#[unsafe(no_mangle)]
+pub extern "C" fn create_db_loader(name: *const core::ffi::c_char) -> *mut DBLoader {
+    let _ = name;
+    core::ptr::null_mut()
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn create_db_loader(name: *const core::ffi::c_char) -> *mut core::ffi::c_void {
+    let _ = name;
+    core::ptr::null_mut()
+}
+
+#[cfg(all(feature = "sqlite", feature = "tls"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn db_tls_init() {}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn linux_hook() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn camera_reset(cam: *mut Camera) {
+    let _ = cam;
+}
+"#,
+    )
+    .unwrap();
+
+    // --raw without --features: no duplicate create_db_loader, Camera is opaque.
+    let res = Command::new(bin)
+        .args(["--raw", "--exported-only"])
+        .arg(&src)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let raw_no_feat = fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        raw_no_feat.matches("create_db_loader").count(),
+        1,
+        "{raw_no_feat}"
+    );
+    assert!(
+        raw_no_feat.contains("extern void * create_db_loader(const char* name);")
+            || raw_no_feat.contains("extern void* create_db_loader(const char* name);"),
+        "{raw_no_feat}"
+    );
+    assert!(
+        raw_no_feat.contains("typedef struct Camera Camera;"),
+        "{raw_no_feat}"
+    );
+    assert!(!raw_no_feat.contains("void* pos"), "{raw_no_feat}");
+    assert!(!raw_no_feat.contains("InternalVertex"), "{raw_no_feat}");
+    assert!(!raw_no_feat.contains("DBLoader"), "{raw_no_feat}");
+    assert!(!raw_no_feat.contains("db_tls_init"), "{raw_no_feat}");
+
+    // With --features sqlite,tls and --cfg target_os=windows (repeatable --features too).
+    let res = Command::new(bin)
+        .args([
+            "--raw",
+            "--exported-only",
+            "--features",
+            "sqlite",
+            "--features=tls",
+            "--cfg",
+            "target_os=windows",
+        ])
+        .arg(&src)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let raw_sqlite = fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        raw_sqlite.matches("create_db_loader").count(),
+        1,
+        "{raw_sqlite}"
+    );
+    assert!(
+        raw_sqlite.contains("typedef struct DBLoader { int id; } DBLoader;"),
+        "{raw_sqlite}"
+    );
+    assert!(
+        raw_sqlite.contains("extern DBLoader * create_db_loader(const char* name);")
+            || raw_sqlite.contains("extern DBLoader* create_db_loader(const char* name);"),
+        "{raw_sqlite}"
+    );
+    assert!(raw_sqlite.contains("extern void db_tls_init(void);"));
+    assert!(!raw_sqlite.contains("linux_hook"), "{raw_sqlite}");
+    assert!(!raw_sqlite.contains("InternalVertex"), "{raw_sqlite}");
+
+    // --help mentions the new flags and --cfg error handling rejects missing/empty specs.
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    let help_err = String::from_utf8_lossy(&help.stderr);
+    for flag in ["--exported-only", "--features", "--cfg"] {
+        assert!(help_err.contains(flag), "missing {flag} in:\n{help_err}");
+    }
+    for bad in [
+        vec!["--features"],
+        vec!["--cfg"],
+        vec!["--cfg="],
+        vec!["--cfg", "   "],
+    ] {
+        let mut cmd = Command::new(bin);
+        if bad.len() == 1 && (bad[0] == "--features" || bad[0] == "--cfg") {
+            cmd.arg(&src).arg(&out).args(&bad);
+        } else {
+            cmd.args(&bad).arg(&src).arg(&out);
+        }
+        let res = cmd.output().unwrap();
+        assert!(!res.status.success(), "expected failure for {bad:?}");
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("Error:"),
+            "expected Error: for {bad:?}, got {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // --version matches Cargo.toml (issue #11).
+    let version = Command::new(bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("genbind {}", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.2");
 }

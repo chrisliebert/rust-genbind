@@ -129,6 +129,13 @@ struct TypeContext<'a> {
     /// Alignment helper structs needed by zero-length arrays, as
     /// `(name, typedef)` in first-use order (see [`zero_len_array_align`]).
     align_helpers: &'a RefCell<Vec<(String, String)>>,
+    /// When `true` (formatting `#[repr(C)]` struct/union fields), unknown or
+    /// unsupported by-value types return `None` instead of substituting `void*`.
+    strict_by_value: bool,
+    /// Records every named type referenced while formatting the current item.
+    referenced_types: Option<&'a RefCell<HashSet<String>>>,
+    /// Records every alignment helper referenced while formatting the current item.
+    referenced_align_helpers: Option<&'a RefCell<HashSet<String>>>,
 }
 
 /// Candidate `(module, name)` keys for a path. Paths are normalized to
@@ -434,42 +441,195 @@ fn has_repr_c_attr(attrs: &[Attribute]) -> bool {
     parse_repr_c_info(attrs).is_some()
 }
 
-fn meta_is_cfg_test(meta: &Meta) -> bool {
-    match meta {
-        Meta::Path(p) => p.is_ident("test"),
-        Meta::List(list) if list.path.is_ident("all") => {
-            if let Ok(nested) =
-                list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            {
-                nested.iter().any(meta_is_cfg_test)
-            } else {
-                false
-            }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    fn not(self) -> Self {
+        match self {
+            TriBool::True => TriBool::False,
+            TriBool::False => TriBool::True,
+            TriBool::Unknown => TriBool::Unknown,
         }
-        Meta::List(list) if list.path.is_ident("any") => {
-            if let Ok(nested) =
-                list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            {
-                !nested.is_empty() && nested.iter().all(meta_is_cfg_test)
-            } else {
-                false
-            }
+    }
+
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (TriBool::False, _) | (_, TriBool::False) => TriBool::False,
+            (TriBool::True, TriBool::True) => TriBool::True,
+            _ => TriBool::Unknown,
         }
-        _ => false,
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (TriBool::True, _) | (_, TriBool::True) => TriBool::True,
+            (TriBool::False, TriBool::False) => TriBool::False,
+            _ => TriBool::Unknown,
+        }
     }
 }
 
-fn is_cfg_test(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if attr.path().is_ident("cfg") {
-            if let Some(nested) = parse_attr_nested_metas(attr) {
-                if nested.len() == 1 && nested.first().is_some_and(meta_is_cfg_test) {
-                    return true;
+#[derive(Default)]
+struct CfgEnv {
+    features: HashSet<String>,
+    cfgs: HashMap<String, Vec<Option<String>>>,
+}
+
+fn parse_cfg_spec(spec: &str) -> Option<(String, Option<String>)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    if let Some((key, val)) = spec.split_once('=') {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let val = val.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val);
+        Some((key.to_string(), Some(val.to_string())))
+    } else {
+        Some((spec.to_string(), None))
+    }
+}
+
+impl CfgEnv {
+    fn from_options(options: &HeaderOptions) -> Self {
+        let mut env = Self::default();
+        for feature in &options.features {
+            let trimmed = feature.trim();
+            if !trimmed.is_empty() {
+                env.features.insert(trimmed.to_string());
+            }
+        }
+        for spec in &options.cfgs {
+            if let Some((key, val)) = parse_cfg_spec(spec) {
+                if key == "feature" {
+                    if let Some(feat) = val {
+                        let feat = feat.trim();
+                        if !feat.is_empty() {
+                            env.features.insert(feat.to_string());
+                        }
+                    }
+                } else {
+                    env.cfgs.entry(key).or_default().push(val);
                 }
             }
         }
+        env
     }
-    false
+
+    fn eval_meta(&self, meta: &Meta) -> TriBool {
+        match meta {
+            Meta::Path(p) => {
+                let Some(ident) = p.get_ident() else {
+                    return TriBool::Unknown;
+                };
+                let key = clean_ident(ident);
+                if let Some(vals) = self.cfgs.get(&key) {
+                    if vals.iter().any(Option::is_none) {
+                        TriBool::True
+                    } else {
+                        TriBool::False
+                    }
+                } else if key == "test" {
+                    TriBool::False
+                } else {
+                    TriBool::Unknown
+                }
+            }
+            Meta::NameValue(nv) => {
+                let Some(ident) = nv.path.get_ident() else {
+                    return TriBool::Unknown;
+                };
+                let Expr::Lit(expr_lit) = &nv.value else {
+                    return TriBool::Unknown;
+                };
+                let Lit::Str(lit_str) = &expr_lit.lit else {
+                    return TriBool::Unknown;
+                };
+                let key = clean_ident(ident);
+                let val = lit_str.value();
+                if key == "feature" {
+                    if self.features.contains(&val) {
+                        TriBool::True
+                    } else {
+                        TriBool::False
+                    }
+                } else if let Some(vals) = self.cfgs.get(&key) {
+                    if vals.iter().any(|v| v.as_deref() == Some(val.as_str())) {
+                        TriBool::True
+                    } else {
+                        TriBool::False
+                    }
+                } else {
+                    TriBool::Unknown
+                }
+            }
+            Meta::List(list) if list.path.is_ident("all") => {
+                let Ok(nested) =
+                    list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                else {
+                    return TriBool::Unknown;
+                };
+                let mut acc = TriBool::True;
+                for m in &nested {
+                    acc = acc.and(self.eval_meta(m));
+                }
+                acc
+            }
+            Meta::List(list) if list.path.is_ident("any") => {
+                let Ok(nested) =
+                    list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                else {
+                    return TriBool::Unknown;
+                };
+                let mut acc = TriBool::False;
+                for m in &nested {
+                    acc = acc.or(self.eval_meta(m));
+                }
+                acc
+            }
+            Meta::List(list) if list.path.is_ident("not") => {
+                let Ok(nested) =
+                    list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                else {
+                    return TriBool::Unknown;
+                };
+                if nested.len() == 1 {
+                    self.eval_meta(&nested[0]).not()
+                } else {
+                    TriBool::Unknown
+                }
+            }
+            _ => TriBool::Unknown,
+        }
+    }
+
+    fn is_disabled(&self, attrs: &[Attribute]) -> bool {
+        for attr in attrs {
+            if attr.path().is_ident("cfg") {
+                if let Some(nested) = parse_attr_nested_metas(attr) {
+                    if nested.len() == 1
+                        && nested
+                            .first()
+                            .is_some_and(|m| self.eval_meta(m) == TriBool::False)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 fn has_any_cfg_attr(attrs: &[Attribute]) -> bool {
@@ -525,6 +685,7 @@ fn collect_items_from_file(
     file_path: &Path,
     is_entry: bool,
     module: &str,
+    cfg_env: &CfgEnv,
     visited: &mut HashSet<PathBuf>,
     out_items: &mut Vec<CollectedItem>,
 ) -> Result<(), Error> {
@@ -556,6 +717,7 @@ fn collect_items_from_file(
         parent_dir,
         &mod_search_dir,
         module,
+        cfg_env,
         visited,
         out_items,
     )
@@ -590,11 +752,12 @@ fn collect_items(
     current_file_dir: &Path,
     mod_search_dir: &Path,
     module: &str,
+    cfg_env: &CfgEnv,
     visited: &mut HashSet<PathBuf>,
     out_items: &mut Vec<CollectedItem>,
 ) -> Result<(), Error> {
     for item in items {
-        if is_cfg_test(item_attrs(&item)) {
+        if cfg_env.is_disabled(item_attrs(&item)) {
             continue;
         }
 
@@ -614,13 +777,21 @@ fn collect_items(
                         &child_dir,
                         &child_dir,
                         &child_module,
+                        cfg_env,
                         visited,
                         out_items,
                     )?;
                 } else if let Some(mod_file) =
                     resolve_external_mod_file(&item_mod, current_file_dir, mod_search_dir)
                 {
-                    collect_items_from_file(&mod_file, false, &child_module, visited, out_items)?;
+                    collect_items_from_file(
+                        &mod_file,
+                        false,
+                        &child_module,
+                        cfg_env,
+                        visited,
+                        out_items,
+                    )?;
                 } else if !has_any_cfg_attr(&item_mod.attrs) {
                     return Err(Error::MissingModule {
                         module: clean_ident(&item_mod.ident),
@@ -829,6 +1000,9 @@ fn align_helper(c_type: &str, ctx: &TypeContext<'_>) -> String {
         (suffix.trim_matches('_').to_string(), format!("{c_type} x"))
     };
     let name = format!("genbind_align_{suffix}");
+    if let Some(used) = ctx.referenced_align_helpers {
+        used.borrow_mut().insert(name.clone());
+    }
     let mut helpers = ctx.align_helpers.borrow_mut();
     if !helpers.iter().any(|(n, _)| n == &name) {
         helpers.push((
@@ -1018,27 +1192,32 @@ fn named_type_to_c(
     in_fn_ptr: bool,
 ) -> Option<String> {
     let defined = ctx.defined_types.contains(ident);
-    if !defined {
+    let result = if !defined {
         if in_pointer || in_fn_ptr {
             if ctx.opaque_types.contains(ident) {
-                return Some(ident.to_string());
-            }
-            if let Some(kw) = kind.c_keyword() {
-                return Some(format!("{kw} {ident}"));
-            }
-            if kind == ReprCKind::Enum {
-                return Some(format!("enum {ident}"));
+                ident.to_string()
+            } else if let Some(kw) = kind.c_keyword() {
+                format!("{kw} {ident}")
+            } else if kind == ReprCKind::Enum {
+                format!("enum {ident}")
+            } else {
+                ident.to_string()
             }
         } else if ctx.current_name != Some(ident) {
             return None;
+        } else {
+            ident.to_string()
         }
+    } else {
+        ident.to_string()
+    };
+    if let Some(refs) = ctx.referenced_types {
+        refs.borrow_mut().insert(ident.to_string());
     }
-    Some(ident.to_string())
+    Some(result)
 }
 
-/// A crate-defined type without `#[repr(C)]` behind a pointer becomes an
-/// opaque C struct (`typedef struct Engine Engine;` + `Engine*`).
-fn local_opaque_name(path: &syn::Path, ctx: &TypeContext<'_>) -> Option<String> {
+fn local_opaque_ident(path: &syn::Path, ctx: &TypeContext<'_>) -> Option<String> {
     let first = clean_ident(&path.segments.first()?.ident);
     let local_path =
         path.segments.len() == 1 || matches!(first.as_str(), "crate" | "self" | "super");
@@ -1046,8 +1225,15 @@ fn local_opaque_name(path: &syn::Path, ctx: &TypeContext<'_>) -> Option<String> 
         return None;
     }
     let name = clean_ident(&path.segments.last()?.ident);
-    if !ctx.local_types.contains(&name) {
-        return None;
+    ctx.local_types.contains(&name).then_some(name)
+}
+
+/// A crate-defined type without `#[repr(C)]` behind a pointer becomes an
+/// opaque C struct (`typedef struct Engine Engine;` + `Engine*`).
+fn local_opaque_name(path: &syn::Path, ctx: &TypeContext<'_>) -> Option<String> {
+    let name = local_opaque_ident(path, ctx)?;
+    if let Some(refs) = ctx.referenced_types {
+        refs.borrow_mut().insert(name.clone());
     }
     let mut used = ctx.used_local_opaque.borrow_mut();
     if !used.contains(&name) {
@@ -1114,6 +1300,12 @@ fn type_to_c(
                 eprintln!("Could not find C equivalent for {raw} behind a pointer, using void*");
                 return Some("void".to_string());
             }
+            if ctx.strict_by_value && !in_fn_ptr {
+                eprintln!(
+                    "Unknown or external by-value type `{raw}`; cannot emit a layout-compatible C definition"
+                );
+                return None;
+            }
             eprintln!("Could not find C equivalent for {raw}, using void*");
             Some("void*".to_string())
         }
@@ -1121,6 +1313,12 @@ fn type_to_c(
         _ if in_pointer => {
             eprintln!("Unsupported Rust pointee type in FFI signature, using void*");
             Some("void".to_string())
+        }
+        _ if ctx.strict_by_value && !in_fn_ptr => {
+            eprintln!(
+                "Unsupported Rust by-value type in FFI layout; cannot emit a layout-compatible C definition"
+            );
+            None
         }
         _ => {
             eprintln!("Unsupported Rust type in FFI signature, using void*");
@@ -1297,6 +1495,12 @@ fn format_c_decl_resolved(
             let mut dims = Vec::new();
             let mut current_elem = elem.as_ref();
             let Some(first_dim) = format_c_int_expr(len, ctx, 0) else {
+                if ctx.strict_by_value && !in_fn_ptr {
+                    eprintln!(
+                        "Unsupported array length expression in FFI layout; cannot emit a layout-compatible C definition"
+                    );
+                    return None;
+                }
                 eprintln!("Unsupported array length expression in FFI signature, using void*");
                 return Some(match name {
                     Some(n) => format!("void* {n}"),
@@ -1311,6 +1515,12 @@ fn format_c_decl_resolved(
                     break;
                 };
                 let Some(dim) = format_c_int_expr(&inner.len, ctx, 0) else {
+                    if ctx.strict_by_value && !in_fn_ptr {
+                        eprintln!(
+                            "Unsupported array length expression in FFI layout; cannot emit a layout-compatible C definition"
+                        );
+                        return None;
+                    }
                     eprintln!("Unsupported array length expression in FFI signature, using void*");
                     return Some(match name {
                         Some(n) => format!("void* {n}"),
@@ -1649,6 +1859,9 @@ fn order_repr_c_items<'a>(
             local_types: &no_types,
             used_local_opaque: &no_used,
             align_helpers: &no_helpers,
+            strict_by_value: false,
+            referenced_types: None,
+            referenced_align_helpers: None,
         };
         let deps = item.item.deps(&ctx);
         let mut seen_hard = HashSet::new();
@@ -1885,11 +2098,26 @@ fn format_fields(
     sequential: bool,
     ctx: &TypeContext<'_>,
 ) -> Option<(String, Vec<AlignReq>)> {
+    let field_ctx = TypeContext {
+        known_types: ctx.known_types,
+        defined_types: ctx.defined_types,
+        type_aliases: ctx.type_aliases,
+        const_exprs: ctx.const_exprs,
+        module: ctx.module,
+        current_name: ctx.current_name,
+        opaque_types: ctx.opaque_types,
+        local_types: ctx.local_types,
+        used_local_opaque: ctx.used_local_opaque,
+        align_helpers: ctx.align_helpers,
+        strict_by_value: true,
+        referenced_types: ctx.referenced_types,
+        referenced_align_helpers: ctx.referenced_align_helpers,
+    };
     let mut body = String::new();
     let mut pending: Vec<AlignReq> = Vec::new();
     for field in fields {
         let field_name = field.ident.as_ref().map(clean_ident).unwrap_or_default();
-        if let Some(zla) = zero_len_array_align(&field.ty, ctx) {
+        if let Some(zla) = zero_len_array_align(&field.ty, &field_ctx) {
             // `repr(packed)` caps every field's alignment at 1.
             match zla {
                 _ if packed => {}
@@ -1904,10 +2132,11 @@ fn format_fields(
             }
             continue;
         }
-        if is_zst_field_type(&field.ty, ctx, 0) {
+        if is_zst_field_type(&field.ty, &field_ctx, 0) {
             continue;
         }
-        let Some(mut field_decl) = format_c_decl(&field.ty, Some(&field_name), ctx, false) else {
+        let Some(mut field_decl) = format_c_decl(&field.ty, Some(&field_name), &field_ctx, false)
+        else {
             eprintln!(
                 "Skipping #[repr(C)] {kind} `{typename}`: field `{field_name}` uses an unsupported or unemitted type"
             );
@@ -2348,6 +2577,97 @@ fn normalize_item_paths(items: &mut [CollectedItem]) {
     }
 }
 
+/// Computes the set of `#[repr(C)]` type names transitively referenced by
+/// any exported function signature (used to avoid formatting or warning on
+/// completely unreachable internal structs in `exported_only` mode).
+fn pre_reachable_repr_c_types(
+    repr_c_items: &[ScopedReprCItem<'_>],
+    exported_fns: &[(&ItemFn, String, String)],
+    known_types: &HashMap<String, ReprCKind>,
+    type_aliases: &HashMap<String, HashMap<String, &Type>>,
+    const_exprs: &HashMap<String, HashMap<String, &Expr>>,
+) -> HashSet<String> {
+    let empty_set = HashSet::new();
+    let no_used = RefCell::new(Vec::new());
+    let no_helpers = RefCell::new(Vec::new());
+    let mut item_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, scoped) in repr_c_items.iter().enumerate() {
+        item_by_name
+            .entry(scoped.item.name())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut queue = Vec::new();
+    let mut seen = HashSet::new();
+    for (fn_item, module, _) in exported_fns {
+        if !fn_item.sig.generics.params.is_empty() {
+            continue;
+        }
+        let ctx = TypeContext {
+            known_types,
+            defined_types: &empty_set,
+            type_aliases,
+            const_exprs,
+            module,
+            current_name: None,
+            opaque_types: &empty_set,
+            local_types: &empty_set,
+            used_local_opaque: &no_used,
+            align_helpers: &no_helpers,
+            strict_by_value: false,
+            referenced_types: None,
+            referenced_align_helpers: None,
+        };
+        let mut deps = TypeDeps::default();
+        for input in &fn_item.sig.inputs {
+            if let FnArg::Typed(pat_type) = input {
+                collect_type_deps(&pat_type.ty, &ctx, false, &mut deps, 0);
+            }
+        }
+        if let ReturnType::Type(_, ret_ty) = &fn_item.sig.output {
+            collect_type_deps(ret_ty, &ctx, false, &mut deps, 0);
+        }
+        for name in deps.value.into_iter().chain(deps.pointer) {
+            if seen.insert(name.clone()) {
+                queue.push(name);
+            }
+        }
+    }
+
+    while let Some(name) = queue.pop() {
+        let Some(indices) = item_by_name.get(&name) else {
+            continue;
+        };
+        for &idx in indices {
+            let scoped = &repr_c_items[idx];
+            let ctx = TypeContext {
+                known_types,
+                defined_types: &empty_set,
+                type_aliases,
+                const_exprs,
+                module: &scoped.module,
+                current_name: None,
+                opaque_types: &empty_set,
+                local_types: &empty_set,
+                used_local_opaque: &no_used,
+                align_helpers: &no_helpers,
+                strict_by_value: false,
+                referenced_types: None,
+                referenced_align_helpers: None,
+            };
+            let deps = scoped.item.deps(&ctx);
+            for dep in deps.value.into_iter().chain(deps.pointer) {
+                if seen.insert(dep.clone()) {
+                    queue.push(dep);
+                }
+            }
+        }
+    }
+
+    seen
+}
+
 /// Parses `input_src` and its submodules, returning C declarations for
 /// `#[repr(C)]` types and `#[no_mangle]` / `#[unsafe(no_mangle)]` functions.
 ///
@@ -2372,7 +2692,22 @@ fn normalize_item_paths(items: &mut [CollectedItem]) {
 /// let _ = fs::remove_dir_all(&dir);
 /// ```
 pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
-    collect_c_declarations(input_src).map(|(decls, _)| decls)
+    collect_c_declarations(input_src, &HeaderOptions::default()).map(|(decls, _)| decls)
+}
+
+/// Like [`try_get_c_declarations`], applying [`HeaderOptions`] such as
+/// [`HeaderOptions::features`], [`HeaderOptions::cfgs`], and
+/// [`HeaderOptions::exported_only`].
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] if reading fails, [`Error::Parse`] on syntax errors,
+/// or [`Error::MissingModule`] if a `mod <name>;` file can't be found.
+pub fn try_get_c_declarations_with_options(
+    input_src: &Path,
+    options: &HeaderOptions,
+) -> Result<Vec<String>, Error> {
+    collect_c_declarations(input_src, options).map(|(decls, _)| decls)
 }
 
 /// Like [`try_get_c_declarations`], also returning the sorted canonical paths
@@ -2388,14 +2723,31 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
 pub fn try_get_c_declarations_with_deps(
     input_src: &Path,
 ) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
-    collect_c_declarations(input_src)
+    collect_c_declarations(input_src, &HeaderOptions::default())
+}
+
+/// Like [`try_get_c_declarations_with_deps`], applying [`HeaderOptions`].
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] if reading fails, [`Error::Parse`] on syntax errors,
+/// or [`Error::MissingModule`] if a `mod <name>;` file can't be found.
+pub fn try_get_c_declarations_with_options_and_deps(
+    input_src: &Path,
+    options: &HeaderOptions,
+) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
+    collect_c_declarations(input_src, options)
 }
 
 /// Declarations plus the canonical paths of every source file that was parsed.
-fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
+fn collect_c_declarations(
+    input_src: &Path,
+    options: &HeaderOptions,
+) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
+    let cfg_env = CfgEnv::from_options(options);
     let mut visited = HashSet::new();
     let mut all_items = Vec::new();
-    collect_items_from_file(input_src, true, "", &mut visited, &mut all_items)?;
+    collect_items_from_file(input_src, true, "", &cfg_env, &mut visited, &mut all_items)?;
     let mut source_files: Vec<PathBuf> = visited.into_iter().collect();
     source_files.sort();
     normalize_item_paths(&mut all_items);
@@ -2493,14 +2845,29 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
 
     // A name defined both with and without `#[repr(C)]` is treated as the C type.
     local_types.retain(|name| !known_types.contains_key(name));
+    if options.exported_only {
+        let pre_reachable = pre_reachable_repr_c_types(
+            &repr_c_items,
+            &exported_fns,
+            &known_types,
+            &type_aliases,
+            &const_exprs,
+        );
+        repr_c_items.retain(|scoped| pre_reachable.contains(&scoped.item.name()));
+    }
+
     let mut defined_types = HashSet::new();
     let mut opaque_types: HashSet<String> = HashSet::new();
     let used_local_opaque = RefCell::new(Vec::new());
     let align_helpers = RefCell::new(Vec::new());
-    let mut c_declarations = Vec::new();
+    let mut emitted_types: Vec<(String, Vec<String>)> = Vec::new();
+    let mut type_deps: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut type_helpers: HashMap<String, HashSet<String>> = HashMap::new();
 
     for scoped in order_repr_c_items(repr_c_items, &known_types, &type_aliases, &const_exprs) {
         let item_name = scoped.item.name();
+        let item_refs = RefCell::new(HashSet::new());
+        let item_helpers = RefCell::new(HashSet::new());
         let ctx = TypeContext {
             known_types: &known_types,
             defined_types: &defined_types,
@@ -2512,6 +2879,9 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
             local_types: &local_types,
             used_local_opaque: &used_local_opaque,
             align_helpers: &align_helpers,
+            strict_by_value: false,
+            referenced_types: Some(&item_refs),
+            referenced_align_helpers: Some(&item_helpers),
         };
         let decls = match scoped.item {
             ReprCItem::Enum(it) => format_enum_declaration(it, &ctx),
@@ -2519,19 +2889,33 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
             ReprCItem::Union(it) => format_union_declaration(it, &ctx).map(|d| vec![d]),
         };
         if let Some(ds) = decls {
-            defined_types.insert(item_name);
-            c_declarations.extend(ds);
+            defined_types.insert(item_name.clone());
+            type_deps
+                .entry(item_name.clone())
+                .or_default()
+                .extend(item_refs.into_inner());
+            type_helpers
+                .entry(item_name.clone())
+                .or_default()
+                .extend(item_helpers.into_inner());
+            emitted_types.push((item_name, ds));
         } else if !defined_types.contains(&item_name) && !opaque_types.contains(&item_name) {
             // Keep pointers to the skipped type valid C by declaring it opaque.
             eprintln!(
                 "Emitting opaque forward declaration `typedef struct {item_name} {item_name};` for skipped #[repr(C)] type `{item_name}`"
             );
-            c_declarations.push(format!("typedef struct {item_name} {item_name};"));
+            emitted_types.push((
+                item_name.clone(),
+                vec![format!("typedef struct {item_name} {item_name};")],
+            ));
             opaque_types.insert(item_name);
         }
     }
 
+    let mut fn_decls = Vec::new();
+    let mut fn_root_types = HashSet::new();
     for (fn_item, module, symbol_name) in exported_fns {
+        let fn_refs = RefCell::new(HashSet::new());
         let ctx = TypeContext {
             known_types: &known_types,
             defined_types: &defined_types,
@@ -2543,15 +2927,55 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
             local_types: &local_types,
             used_local_opaque: &used_local_opaque,
             align_helpers: &align_helpers,
+            strict_by_value: false,
+            referenced_types: Some(&fn_refs),
+            referenced_align_helpers: None,
         };
         if let Some(d) = format_fn_declaration(fn_item, &symbol_name, &ctx) {
-            c_declarations.push(d);
+            fn_root_types.extend(fn_refs.into_inner());
+            fn_decls.push(d);
         }
     }
+
+    let mut c_declarations = Vec::new();
+    let (reachable_types, needed_helpers) = if options.exported_only {
+        let mut reachable = HashSet::new();
+        let mut needed_helpers = HashSet::new();
+        let mut queue: Vec<String> = fn_root_types.into_iter().collect();
+        while let Some(name) = queue.pop() {
+            if !reachable.insert(name.clone()) {
+                continue;
+            }
+            if let Some(helpers) = type_helpers.get(&name) {
+                needed_helpers.extend(helpers.iter().cloned());
+            }
+            if let Some(deps) = type_deps.get(&name) {
+                for dep in deps {
+                    if !reachable.contains(dep) {
+                        queue.push(dep.clone());
+                    }
+                }
+            }
+        }
+        (Some(reachable), Some(needed_helpers))
+    } else {
+        (None, None)
+    };
+
+    for (item_name, ds) in emitted_types {
+        if reachable_types
+            .as_ref()
+            .is_none_or(|r| r.contains(&item_name))
+        {
+            c_declarations.extend(ds);
+        }
+    }
+    c_declarations.extend(fn_decls);
 
     let forward: Vec<String> = used_local_opaque
         .into_inner()
         .into_iter()
+        .filter(|name| reachable_types.as_ref().is_none_or(|r| r.contains(name)))
         .map(|name| {
             eprintln!(
                 "Emitting opaque forward declaration for non-#[repr(C)] type `{name}` used behind a pointer"
@@ -2565,6 +2989,7 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
     let helpers: Vec<String> = align_helpers
         .into_inner()
         .into_iter()
+        .filter(|(name, _)| needed_helpers.as_ref().is_none_or(|h| h.contains(name)))
         .map(|(_, decl)| decl)
         .collect();
     if !helpers.is_empty() {
@@ -2604,6 +3029,15 @@ pub struct HeaderOptions {
     /// `#include <stdint.h>` instead of only the headers detected from the
     /// declarations.
     pub include_std: bool,
+    /// Only emit type definitions and opaque forward declarations transitively
+    /// referenced by exported `#[no_mangle]` / `#[export_name]` functions.
+    pub exported_only: bool,
+    /// Cargo feature names enabled when evaluating `#[cfg(feature = "...")]`
+    /// attributes. Any feature not listed here evaluates to `false`.
+    pub features: Vec<String>,
+    /// Additional `#[cfg(...)]` flags (`"NAME"` or `"NAME=VALUE"`). Unspecified
+    /// non-`feature`, non-`test` keys remain unknown and are kept.
+    pub cfgs: Vec<String>,
 }
 
 impl HeaderOptions {
@@ -2637,6 +3071,35 @@ impl HeaderOptions {
     #[must_use]
     pub fn include_std(mut self, include_std: bool) -> Self {
         self.include_std = include_std;
+        self
+    }
+
+    /// Sets [`HeaderOptions::exported_only`].
+    #[must_use]
+    pub fn exported_only(mut self, exported_only: bool) -> Self {
+        self.exported_only = exported_only;
+        self
+    }
+
+    /// Sets [`HeaderOptions::features`].
+    #[must_use]
+    pub fn features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.features = features.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets [`HeaderOptions::cfgs`].
+    #[must_use]
+    pub fn cfgs<I, S>(mut self, cfgs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cfgs = cfgs.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -2867,7 +3330,7 @@ pub fn try_write_c_header_with_deps(
     output_path: &Path,
     options: &HeaderOptions,
 ) -> Result<Vec<PathBuf>, Error> {
-    let (declarations, source_files) = collect_c_declarations(input_path)?;
+    let (declarations, source_files) = collect_c_declarations(input_path, options)?;
     // Check before creating (and truncating) the output file.
     for source_file in std::iter::once(input_path).chain(source_files.iter().map(PathBuf::as_path))
     {
@@ -3542,8 +4005,12 @@ pub extern "C" fn shared_once() {}
             1
         );
         assert!(decls.contains(&String::from(
-            "typedef struct CyclicFallbacks { void* bad_alias; void* bad_arr; } CyclicFallbacks;"
+            "typedef struct CyclicFallbacks CyclicFallbacks;"
         )));
+        assert!(
+            !decls.iter().any(|d| d.contains("void* bad_")),
+            "{decls:#?}"
+        );
     }
 
     #[test]
@@ -4953,5 +5420,303 @@ pub extern "C" fn pick_color(c: Color, m: Mode) -> Port {
             try_write_c_header_with_deps(&src, &bad_dest, &HeaderOptions::new()),
             Err(Error::Io { .. })
         ));
+    }
+
+    #[test]
+    fn unknown_by_value_fields_become_opaque_not_void_ptr() {
+        let decls = decls_for(
+            "unknown_by_value",
+            &[(
+                "lib.rs",
+                r#"
+pub struct LocalNonRepr { x: i32 }
+
+#[repr(C)]
+pub struct Helper {
+    pub v: i32,
+}
+
+#[repr(C)]
+pub struct Camera {
+    pub modelview_matrix: [[f32; 4]; 4],
+    pub position: glam::Vec3,
+    pub direction: Vec3,
+    pub helper: Helper,
+    pub yaw: f64,
+}
+
+#[repr(C)]
+pub union UnknownUnion {
+    pub a: i32,
+    pub b: external_crate::Thing,
+}
+
+#[repr(C)]
+pub struct WithUnknownArray {
+    pub items: [external_crate::Item; 4],
+}
+
+#[repr(C)]
+pub struct WithUnknownZla {
+    pub a: u8,
+    pub z: [external_crate::Align; 0],
+    pub b: u8,
+}
+
+#[repr(C)]
+pub struct WithLocalByValue {
+    pub inner: LocalNonRepr,
+}
+
+#[repr(C)]
+pub struct WithUnknownPtr {
+    pub p: *mut external_crate::Opaque,
+    pub cb: extern "C" fn(external_crate::ByValArg),
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_camera() -> *mut Camera { core::ptr::null_mut() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn camera_by_value(c: Camera) { let _ = c; }
+"#,
+            )],
+        );
+        for opaque in [
+            "Camera",
+            "UnknownUnion",
+            "WithUnknownArray",
+            "WithUnknownZla",
+            "WithLocalByValue",
+        ] {
+            assert_has(&decls, &format!("typedef struct {opaque} {opaque};"));
+            assert!(
+                !decls.iter().any(|d| d.contains(&format!("{opaque} {{"))),
+                "should not emit body for {opaque}: {decls:#?}"
+            );
+        }
+        assert!(
+            !decls.iter().any(|d| d.contains("void* position")),
+            "{decls:#?}"
+        );
+        assert_has(&decls, "extern Camera* get_camera(void);");
+        assert!(
+            !decls.iter().any(|d| d.contains("camera_by_value")),
+            "{decls:#?}"
+        );
+        // Pointers and function pointers to unknown types still keep the struct valid.
+        assert_has(
+            &decls,
+            "typedef struct WithUnknownPtr { void* p; void (*cb)(void*); } WithUnknownPtr;",
+        );
+    }
+
+    #[test]
+    fn exported_only_filters_unreachable_types_and_helpers() {
+        use crate::{HeaderOptions, try_get_c_declarations_with_options};
+        let dir = TempDir::new("exported_only");
+        let entry = dir.path().join("lib.rs");
+        std::fs::write(
+            &entry,
+            r#"
+#[repr(C)]
+pub struct InternalVulkan {
+    pub x: f32,
+    pub z: [u64; 0],
+    pub y: u8,
+}
+
+#[repr(C)]
+pub struct InternalOnlyBad {
+    pub v: glam::Vec3,
+}
+
+#[repr(C)]
+pub struct InternalForCamera {
+    pub v: i32,
+}
+
+#[repr(C)]
+pub struct Camera {
+    pub pos: glam::Vec3,
+    pub hidden: InternalForCamera,
+}
+
+#[repr(C)]
+pub struct UnusedLocalRef {
+    pub e: *mut UnusedEngine,
+}
+pub struct UnusedEngine { _x: u8 }
+pub struct UsedEngine { _x: u8 }
+
+#[repr(C)]
+pub struct TransitiveLeaf {
+    pub code: i32,
+}
+
+#[repr(C)]
+pub struct Mouse {
+    pub x: i32,
+    pub leaf: TransitiveLeaf,
+}
+
+#[repr(u8)]
+pub enum KeyCode {
+    Space = 32,
+}
+
+#[repr(u8)]
+pub enum UnusedEnum {
+    UnusedVar = 1,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn poll_event(key: KeyCode, mouse: *const Mouse, cam: *mut Camera, eng: *mut UsedEngine) {
+    let _ = (key, mouse, cam, eng);
+}
+"#,
+        )
+        .unwrap();
+
+        let decls =
+            try_get_c_declarations_with_options(&entry, &HeaderOptions::new().exported_only(true))
+                .unwrap();
+        assert_has(&decls, "typedef struct UsedEngine UsedEngine;");
+        assert_has(&decls, "typedef struct Camera Camera;");
+        assert_has(&decls, "typedef uint8_t KeyCode;");
+        assert_has(&decls, "enum { Space = 32 };");
+        assert_has(
+            &decls,
+            "typedef struct TransitiveLeaf { int code; } TransitiveLeaf;",
+        );
+        assert_has(
+            &decls,
+            "typedef struct Mouse { int x; TransitiveLeaf leaf; } Mouse;",
+        );
+        assert_has(
+            &decls,
+            "extern void poll_event(KeyCode key, const Mouse* mouse, Camera* cam, UsedEngine* eng);",
+        );
+
+        for dropped in [
+            "InternalVulkan",
+            "InternalOnlyBad",
+            "InternalForCamera",
+            "UnusedLocalRef",
+            "UnusedEngine",
+            "UnusedEnum",
+            "genbind_align_",
+        ] {
+            assert!(
+                !decls.iter().any(|d| d.contains(dropped)),
+                "unexpected `{dropped}` in {decls:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_feature_and_flag_evaluation() {
+        use crate::{HeaderOptions, try_get_c_declarations_with_options_and_deps};
+        let dir = TempDir::new("cfg_features");
+        let entry = dir.path().join("lib.rs");
+        let sqlite_mod = dir.path().join("sqlite_mod.rs");
+        std::fs::write(
+            &entry,
+            r#"
+#[cfg(feature = "sqlite")]
+mod sqlite_mod;
+
+#[cfg(feature = "missing_feat")]
+mod nonexistent_mod;
+
+#[repr(C)]
+#[cfg(feature = "sqlite")]
+pub struct DbHandle {
+    pub id: i32,
+}
+
+#[cfg(feature = "sqlite")]
+#[unsafe(no_mangle)]
+pub extern "C" fn create_db(p: *mut DbHandle) {}
+
+#[cfg(not(feature = "sqlite"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn create_db(p: *mut core::ffi::c_void) {}
+
+#[cfg(all(feature = "sqlite", feature = "extra"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn db_extra() {}
+
+#[cfg(any(feature = "sqlite", feature = "alt"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn db_or_alt() {}
+
+#[cfg(all(feature = "sqlite", target_os = "linux"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite_linux() {}
+
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub extern "C" fn win_only() {}
+
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn unix_only() {}
+
+#[cfg(all(target_os = "linux", not(feature = "sqlite")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn linux_no_sqlite() {}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &sqlite_mod,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn from_sqlite_mod() {}\n",
+        )
+        .unwrap();
+
+        // Default (no features, no cfgs): unset features are false, platform cfgs remain unknown (kept).
+        let (default_decls, default_deps) =
+            try_get_c_declarations_with_options_and_deps(&entry, &HeaderOptions::new()).unwrap();
+        assert_has(&default_decls, "extern void create_db(void* p);");
+        assert_has(&default_decls, "extern void win_only(void);");
+        assert_has(&default_decls, "extern void unix_only(void);");
+        assert_has(&default_decls, "extern void linux_no_sqlite(void);");
+        assert!(!default_decls.iter().any(|d| d.contains("DbHandle")));
+        assert!(!default_decls.iter().any(|d| d.contains("db_extra")));
+        assert!(!default_decls.iter().any(|d| d.contains("db_or_alt")));
+        assert!(!default_decls.iter().any(|d| d.contains("sqlite_linux")));
+        assert!(!default_decls.iter().any(|d| d.contains("from_sqlite_mod")));
+        assert_eq!(default_deps.len(), 1);
+
+        // --features sqlite + --cfg target_os=linux + --cfg unix
+        let opts = HeaderOptions::new()
+            .features(["sqlite"])
+            .cfgs(["target_os=linux", "unix"]);
+        let (sqlite_decls, sqlite_deps) =
+            try_get_c_declarations_with_options_and_deps(&entry, &opts).unwrap();
+        assert_has(
+            &sqlite_decls,
+            "typedef struct DbHandle { int id; } DbHandle;",
+        );
+        assert_has(&sqlite_decls, "extern void create_db(DbHandle* p);");
+        assert_has(&sqlite_decls, "extern void from_sqlite_mod(void);");
+        assert_has(&sqlite_decls, "extern void db_or_alt(void);");
+        assert_has(&sqlite_decls, "extern void sqlite_linux(void);");
+        assert_has(&sqlite_decls, "extern void unix_only(void);");
+        assert!(!sqlite_decls.iter().any(|d| d.contains("void* p")));
+        assert!(!sqlite_decls.iter().any(|d| d.contains("db_extra")));
+        assert!(!sqlite_decls.iter().any(|d| d.contains("win_only")));
+        assert!(!sqlite_decls.iter().any(|d| d.contains("linux_no_sqlite")));
+        assert_eq!(sqlite_deps.len(), 2);
+
+        // --cfg feature=sqlite, --features extra
+        let opts_both = HeaderOptions::new()
+            .features(["extra"])
+            .cfgs(["feature=\"sqlite\""]);
+        let (both_decls, _) =
+            try_get_c_declarations_with_options_and_deps(&entry, &opts_both).unwrap();
+        assert_has(&both_decls, "extern void db_extra(void);");
+        assert_has(&both_decls, "extern void create_db(DbHandle* p);");
     }
 }
