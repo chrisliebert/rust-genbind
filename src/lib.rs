@@ -170,6 +170,7 @@ impl<'a> TypeContext<'a> {
 
 #[derive(Default, Clone)]
 struct ReprInfo {
+    has_c: bool,
     packed: Option<u32>,
     align: Option<u32>,
     int_ty: Option<String>,
@@ -291,8 +292,34 @@ fn is_integer_repr_name(name: &str) -> bool {
     )
 }
 
-fn parse_repr_c_info(attrs: &[Attribute]) -> Option<ReprInfo> {
-    let mut found_c = false;
+fn repr_int_to_c_type(int_ty: &str) -> Option<&'static str> {
+    Some(match int_ty {
+        "u8" => "uint8_t",
+        "i8" => "int8_t",
+        "u16" => "uint16_t",
+        "i16" => "int16_t",
+        "u32" => "uint32_t",
+        "i32" => "int32_t",
+        "u64" => "uint64_t",
+        "i64" => "int64_t",
+        "usize" => "size_t",
+        "isize" => "ptrdiff_t",
+        "c_char" => "char",
+        "c_schar" => "signed char",
+        "c_uchar" => "unsigned char",
+        "c_short" => "short",
+        "c_ushort" => "unsigned short",
+        "c_int" => "int",
+        "c_uint" => "unsigned int",
+        "c_long" => "long",
+        "c_ulong" => "unsigned long",
+        "c_longlong" => "long long",
+        "c_ulonglong" => "unsigned long long",
+        _ => return None,
+    })
+}
+
+fn parse_repr_info(attrs: &[Attribute]) -> ReprInfo {
     let mut info = ReprInfo::default();
     for attr in attrs {
         if !attr.path().is_ident("repr") {
@@ -303,7 +330,7 @@ fn parse_repr_c_info(attrs: &[Attribute]) -> Option<ReprInfo> {
         };
         for meta in nested {
             match meta {
-                Meta::Path(p) if p.is_ident("C") => found_c = true,
+                Meta::Path(p) if p.is_ident("C") => info.has_c = true,
                 Meta::Path(p) if p.is_ident("packed") => info.packed = Some(1),
                 Meta::List(list) if list.path.is_ident("align") => {
                     info.align = parse_repr_int_list(&list);
@@ -322,7 +349,49 @@ fn parse_repr_c_info(attrs: &[Attribute]) -> Option<ReprInfo> {
             }
         }
     }
-    found_c.then_some(info)
+    info
+}
+
+fn parse_repr_c_info(attrs: &[Attribute]) -> Option<ReprInfo> {
+    let info = parse_repr_info(attrs);
+    info.has_c.then_some(info)
+}
+
+fn has_repr_c_or_int_attr(attrs: &[Attribute]) -> bool {
+    let info = parse_repr_info(attrs);
+    info.has_c || info.int_ty.is_some()
+}
+
+fn meta_export_name(meta: &Meta) -> Option<String> {
+    if let Meta::NameValue(nv) = meta {
+        if nv.path.is_ident("export_name") {
+            if let Expr::Lit(expr_lit) = &nv.value {
+                if let Lit::Str(lit_str) = &expr_lit.lit {
+                    return Some(lit_str.value());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_export_name_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if let Some(name) = meta_export_name(&attr.meta) {
+            return Some(name);
+        }
+        // Rust 2024 edition requires `#[unsafe(export_name = "...")]`.
+        if attr.path().is_ident("unsafe") {
+            if let Some(nested) = parse_attr_nested_metas(attr) {
+                for meta in &nested {
+                    if let Some(name) = meta_export_name(meta) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn has_no_mangle_attr(attrs: &[Attribute]) -> bool {
@@ -896,14 +965,14 @@ fn map_known_scalar_type(path: &syn::Path) -> Option<&'static str> {
         "c_double" | "double" => "double",
 
         // Fixed-width & standard C typedefs (`libc`, `std::ffi`, etc.)
-        "int8_t" => "char",
+        "int8_t" => "signed char",
         "int16_t" => "short",
         "int32_t" => "int",
-        "int64_t" => "long",
+        "int64_t" => "long long",
         "uint8_t" => "unsigned char",
         "uint16_t" => "unsigned short",
         "uint32_t" => "unsigned int",
-        "uint64_t" => "unsigned long",
+        "uint64_t" => "unsigned long long",
         "size_t" => "size_t",
         "ptrdiff_t" => "ptrdiff_t",
         "intptr_t" => "intptr_t",
@@ -1669,19 +1738,19 @@ fn format_layout_prefix(
     }
 }
 
-fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<String> {
+fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<Vec<String>> {
     if !item.generics.params.is_empty() {
         eprintln!(
-            "Skipping generic #[repr(C)] enum `{}`: C does not support generics",
+            "Skipping generic enum `{}`: C does not support generics",
             item.ident
         );
         return None;
     }
 
     let typename = clean_ident(&item.ident);
-    let prefix = format_layout_prefix("enum", &typename, &item.attrs, &[])?;
+    let info = parse_repr_info(&item.attrs);
     if item.variants.is_empty() {
-        eprintln!("Skipping uninhabited #[repr(C)] enum `{typename}`: C enums cannot be empty");
+        eprintln!("Skipping uninhabited enum `{typename}`: C enums cannot be empty");
         return None;
     }
 
@@ -1689,7 +1758,7 @@ fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<Str
     for variant in &item.variants {
         if !matches!(variant.fields, Fields::Unit) {
             eprintln!(
-                "Skipping #[repr(C)] enum `{typename}`: variant `{}` carries fields",
+                "Skipping enum `{typename}`: variant `{}` carries fields",
                 variant.ident
             );
             return None;
@@ -1697,9 +1766,7 @@ fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<Str
         let v_name = clean_ident(&variant.ident);
         if let Some((_, expr)) = &variant.discriminant {
             let Some(val) = format_c_int_expr(expr, ctx, 0) else {
-                eprintln!(
-                    "Skipping #[repr(C)] enum `{typename}`: unsupported discriminant on `{v_name}`"
-                );
+                eprintln!("Skipping enum `{typename}`: unsupported discriminant on `{v_name}`");
                 return None;
             };
             variants.push(format!("{v_name} = {val}"));
@@ -1708,10 +1775,30 @@ fn format_enum_declaration(item: &ItemEnum, ctx: &TypeContext<'_>) -> Option<Str
         }
     }
 
-    Some(format!(
+    if let Some(int_ty) = &info.int_ty {
+        if info.packed.is_some() || info.align.is_some() {
+            eprintln!(
+                "Skipping enum `{typename}`: packed/align modifiers are not supported on fixed-width enums"
+            );
+            return None;
+        }
+        let Some(c_int_ty) = repr_int_to_c_type(int_ty) else {
+            eprintln!(
+                "Skipping enum `{typename}`: #[repr({int_ty})] cannot be emitted as a compatible C integer type"
+            );
+            return None;
+        };
+        return Some(vec![
+            format!("typedef {c_int_ty} {typename};"),
+            format!("enum {{ {} }};", variants.join(", ")),
+        ]);
+    }
+
+    let prefix = format_layout_prefix("enum", &typename, &item.attrs, &[])?;
+    Some(vec![format!(
         "typedef {prefix} {{ {} }} {typename};",
         variants.join(", ")
-    ))
+    )])
 }
 
 fn format_struct_declaration(item: &ItemStruct, ctx: &TypeContext<'_>) -> Option<String> {
@@ -1840,22 +1927,18 @@ fn is_array_type(ty: &Type, ctx: &TypeContext<'_>) -> bool {
     matches!(resolve_type(ty, ctx), Type::Array(_))
 }
 
-fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String> {
+fn format_fn_declaration(item: &ItemFn, fn_name: &str, ctx: &TypeContext<'_>) -> Option<String> {
     if !item.sig.generics.params.is_empty() {
-        eprintln!(
-            "Skipping generic #[no_mangle] function `{}`: C does not support generics",
-            item.sig.ident
-        );
+        eprintln!("Skipping generic exported function `{fn_name}`: C does not support generics");
         return None;
     }
 
-    let fn_name = clean_ident(&item.sig.ident);
     let mut params = Vec::new();
     for (idx, input) in item.sig.inputs.iter().enumerate() {
         if let FnArg::Typed(pat_type) = input {
             if is_array_type(&pat_type.ty, ctx) {
                 eprintln!(
-                    "Skipping #[no_mangle] function `{fn_name}`: array-valued parameters are not ABI-compatible with C"
+                    "Skipping exported function `{fn_name}`: array-valued parameters are not ABI-compatible with C"
                 );
                 return None;
             }
@@ -1865,7 +1948,7 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
             };
             let Some(param) = format_c_decl(&pat_type.ty, Some(&param_name), ctx, false) else {
                 eprintln!(
-                    "Skipping #[no_mangle] function `{fn_name}`: parameter `{param_name}` uses an unsupported or unemitted type"
+                    "Skipping exported function `{fn_name}`: parameter `{param_name}` uses an unsupported or unemitted type"
                 );
                 return None;
             };
@@ -1887,7 +1970,7 @@ fn format_fn_declaration(item: &ItemFn, ctx: &TypeContext<'_>) -> Option<String>
     if let ReturnType::Type(_, ret_ty) = &item.sig.output {
         let Some(decl) = format_c_decl(ret_ty, Some(&fn_declarator), ctx, false) else {
             eprintln!(
-                "Skipping #[no_mangle] function `{fn_name}`: return type is unsupported or was not emitted"
+                "Skipping exported function `{fn_name}`: return type is unsupported or was not emitted"
             );
             return None;
         };
@@ -2292,6 +2375,22 @@ pub fn try_get_c_declarations(input_src: &Path) -> Result<Vec<String>, Error> {
     collect_c_declarations(input_src).map(|(decls, _)| decls)
 }
 
+/// Like [`try_get_c_declarations`], also returning the sorted canonical paths
+/// of every Rust source file parsed (including traversed `mod` files).
+///
+/// This is useful in `build.rs` scripts so every dependency can be passed to
+/// `cargo:rerun-if-changed=...`.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] if reading fails, [`Error::Parse`] on syntax errors,
+/// or [`Error::MissingModule`] if a `mod <name>;` file can't be found.
+pub fn try_get_c_declarations_with_deps(
+    input_src: &Path,
+) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
+    collect_c_declarations(input_src)
+}
+
 /// Declarations plus the canonical paths of every source file that was parsed.
 fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>), Error> {
     let mut visited = HashSet::new();
@@ -2305,12 +2404,12 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
     let mut type_aliases: HashMap<String, HashMap<String, &Type>> = HashMap::new();
     let mut const_exprs: HashMap<String, HashMap<String, &Expr>> = HashMap::new();
     let mut repr_c_items = Vec::new();
-    let mut no_mangle_fns: Vec<(&ItemFn, String)> = Vec::new();
+    let mut exported_fns: Vec<(&ItemFn, String, String)> = Vec::new();
     let mut local_types: HashSet<String> = HashSet::new();
 
     for collected in &all_items {
         match &collected.item {
-            Item::Enum(it) if has_repr_c_attr(&it.attrs) => {
+            Item::Enum(it) if has_repr_c_or_int_attr(&it.attrs) => {
                 known_types.insert(clean_ident(&it.ident), ReprCKind::Enum);
                 repr_c_items.push(ScopedReprCItem {
                     module: collected.module.clone(),
@@ -2352,9 +2451,24 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
                     .or_default()
                     .insert(clean_ident(&it.ident), it.expr.as_ref());
             }
-            Item::Fn(it) if has_no_mangle_attr(&it.attrs) => {
+            Item::Fn(it)
+                if has_no_mangle_attr(&it.attrs)
+                    || extract_export_name_attr(&it.attrs).is_some() =>
+            {
+                let explicit_export = extract_export_name_attr(&it.attrs);
                 if has_c_compatible_abi(it) {
-                    no_mangle_fns.push((it, collected.module.clone()));
+                    let symbol_name = match explicit_export {
+                        Some(name) if is_c_ident(&name) => name,
+                        Some(name) => {
+                            eprintln!(
+                                "Skipping #[export_name = \"{name}\"] function `{}`: exported symbol is not a valid C identifier",
+                                it.sig.ident
+                            );
+                            continue;
+                        }
+                        None => clean_ident(&it.sig.ident),
+                    };
+                    exported_fns.push((it, collected.module.clone(), symbol_name));
                 } else {
                     let abi = it
                         .sig
@@ -2362,8 +2476,13 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
                         .as_ref()
                         .and_then(|abi| abi.name.as_ref())
                         .map_or_else(|| "Rust".to_string(), |name| name.value());
+                    let attr_label = if explicit_export.is_some() {
+                        "#[export_name]"
+                    } else {
+                        "#[no_mangle]"
+                    };
                     eprintln!(
-                        "Skipping #[no_mangle] function `{}`: it uses the \"{abi}\" ABI; declare it `extern \"C\"` to call it from C",
+                        "Skipping {attr_label} function `{}`: it uses the \"{abi}\" ABI; declare it `extern \"C\"` to call it from C",
                         it.sig.ident
                     );
                 }
@@ -2394,14 +2513,14 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
             used_local_opaque: &used_local_opaque,
             align_helpers: &align_helpers,
         };
-        let decl = match scoped.item {
+        let decls = match scoped.item {
             ReprCItem::Enum(it) => format_enum_declaration(it, &ctx),
-            ReprCItem::Struct(it) => format_struct_declaration(it, &ctx),
-            ReprCItem::Union(it) => format_union_declaration(it, &ctx),
+            ReprCItem::Struct(it) => format_struct_declaration(it, &ctx).map(|d| vec![d]),
+            ReprCItem::Union(it) => format_union_declaration(it, &ctx).map(|d| vec![d]),
         };
-        if let Some(d) = decl {
+        if let Some(ds) = decls {
             defined_types.insert(item_name);
-            c_declarations.push(d);
+            c_declarations.extend(ds);
         } else if !defined_types.contains(&item_name) && !opaque_types.contains(&item_name) {
             // Keep pointers to the skipped type valid C by declaring it opaque.
             eprintln!(
@@ -2412,7 +2531,7 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
         }
     }
 
-    for (fn_item, module) in no_mangle_fns {
+    for (fn_item, module, symbol_name) in exported_fns {
         let ctx = TypeContext {
             known_types: &known_types,
             defined_types: &defined_types,
@@ -2425,7 +2544,7 @@ fn collect_c_declarations(input_src: &Path) -> Result<(Vec<String>, Vec<PathBuf>
             used_local_opaque: &used_local_opaque,
             align_helpers: &align_helpers,
         };
-        if let Some(d) = format_fn_declaration(fn_item, &ctx) {
+        if let Some(d) = format_fn_declaration(fn_item, &symbol_name, &ctx) {
             c_declarations.push(d);
         }
     }
@@ -2475,6 +2594,16 @@ pub struct HeaderOptions {
     /// no `extern "C"` wrapper. Use this for consumers that can't handle
     /// preprocessor directives, such as LuaJIT's `ffi.cdef`.
     pub raw: bool,
+    /// Custom include guard macro name for `#ifndef` / `#define` / `#endif`.
+    /// When `None` (and [`HeaderOptions::pragma_once`] is `false`), a guard
+    /// name is derived from the output file name (see `GENBIND_<NAME>_H`).
+    pub guard: Option<String>,
+    /// Emit `#pragma once` instead of `#ifndef` / `#define` / `#endif`.
+    pub pragma_once: bool,
+    /// Always emit `#include <stdbool.h>`, `#include <stddef.h>`, and
+    /// `#include <stdint.h>` instead of only the headers detected from the
+    /// declarations.
+    pub include_std: bool,
 }
 
 impl HeaderOptions {
@@ -2489,6 +2618,46 @@ impl HeaderOptions {
         self.raw = raw;
         self
     }
+
+    /// Sets [`HeaderOptions::guard`].
+    #[must_use]
+    pub fn guard(mut self, guard: impl Into<String>) -> Self {
+        self.guard = Some(guard.into());
+        self
+    }
+
+    /// Sets [`HeaderOptions::pragma_once`].
+    #[must_use]
+    pub fn pragma_once(mut self, pragma_once: bool) -> Self {
+        self.pragma_once = pragma_once;
+        self
+    }
+
+    /// Sets [`HeaderOptions::include_std`].
+    #[must_use]
+    pub fn include_std(mut self, include_std: bool) -> Self {
+        self.include_std = include_std;
+        self
+    }
+}
+
+/// Sanitizes an explicit include guard macro name to an ASCII C identifier.
+fn sanitize_guard_name(raw: &str) -> String {
+    let mut guard = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            guard.push(ch);
+        } else {
+            guard.push('_');
+        }
+    }
+    if guard.is_empty() {
+        return "GENBIND_HEADER_H".to_string();
+    }
+    if guard.starts_with(|c: char| c.is_ascii_digit()) {
+        guard.insert(0, '_');
+    }
+    guard
 }
 
 /// Include guard macro for `output_path`: `GENBIND_` followed by the file
@@ -2514,7 +2683,10 @@ fn include_guard_name(output_path: &Path) -> String {
 }
 
 /// Standard headers that declare types used by `declarations`.
-fn required_includes(declarations: &[String]) -> Vec<&'static str> {
+fn required_includes(declarations: &[String], include_std: bool) -> Vec<&'static str> {
+    if include_std {
+        return vec!["stdbool.h", "stddef.h", "stdint.h"];
+    }
     let mut idents = HashSet::new();
     for decl in declarations {
         idents.extend(
@@ -2560,9 +2732,22 @@ fn render_c_header(declarations: &[String], output_path: &Path, options: &Header
     if options.raw {
         return body;
     }
-    let guard = include_guard_name(output_path);
-    let mut out = format!("#ifndef {guard}\n#define {guard}\n\n");
-    let includes = required_includes(declarations);
+    let guard = if options.pragma_once {
+        None
+    } else {
+        Some(
+            options
+                .guard
+                .as_deref()
+                .map(sanitize_guard_name)
+                .unwrap_or_else(|| include_guard_name(output_path)),
+        )
+    };
+    let mut out = match &guard {
+        Some(g) => format!("#ifndef {g}\n#define {g}\n\n"),
+        None => "#pragma once\n\n".to_string(),
+    };
+    let includes = required_includes(declarations, options.include_std);
     for include in &includes {
         out.push_str(&format!("#include <{include}>\n"));
     }
@@ -2574,8 +2759,10 @@ fn render_c_header(declarations: &[String], output_path: &Path, options: &Header
     if !body.is_empty() {
         out.push('\n');
     }
-    out.push_str("#ifdef __cplusplus\n}\n#endif\n\n");
-    out.push_str(&format!("#endif /* {guard} */\n"));
+    out.push_str("#ifdef __cplusplus\n}\n#endif\n");
+    if let Some(g) = guard {
+        out.push_str(&format!("\n#endif /* {g} */\n"));
+    }
     out
 }
 
@@ -2665,6 +2852,21 @@ pub fn try_write_c_header_with_options(
     output_path: &Path,
     options: &HeaderOptions,
 ) -> Result<(), Error> {
+    try_write_c_header_with_deps(input_path, output_path, options).map(|_| ())
+}
+
+/// Like [`try_write_c_header_with_options`], also returning the sorted
+/// canonical paths of every Rust source file parsed (including traversed `mod`
+/// files) for `cargo:rerun-if-changed=...` tracking in `build.rs`.
+///
+/// # Errors
+///
+/// Same as [`try_write_c_header`].
+pub fn try_write_c_header_with_deps(
+    input_path: &Path,
+    output_path: &Path,
+    options: &HeaderOptions,
+) -> Result<Vec<PathBuf>, Error> {
     let (declarations, source_files) = collect_c_declarations(input_path)?;
     // Check before creating (and truncating) the output file.
     for source_file in std::iter::once(input_path).chain(source_files.iter().map(PathBuf::as_path))
@@ -2688,7 +2890,8 @@ pub fn try_write_c_header_with_options(
         .map_err(|source| Error::Io {
             path: output_path.to_path_buf(),
             source,
-        })
+        })?;
+    Ok(source_files)
 }
 
 /// Convenience wrapper around [`try_write_c_header`] that panics on error.
@@ -2831,7 +3034,7 @@ mod tests {
             "extern void with_libcc_ulonglong_t_parameter(unsigned long long p);",
         )));
         assert!(declarations.contains(&String::from(
-            "extern void with_libcint8_t_parameter(char p);",
+            "extern void with_libcint8_t_parameter(signed char p);",
         )));
         assert!(declarations.contains(&String::from(
             "extern void with_libcint16_t_parameter(short p);",
@@ -2840,7 +3043,7 @@ mod tests {
             "extern void with_libcint32_t_parameter(int p);",
         )));
         assert!(declarations.contains(&String::from(
-            "extern void with_libcint64_t_parameter(long p);",
+            "extern void with_libcint64_t_parameter(long long p);",
         )));
         assert!(declarations.contains(&String::from(
             "extern void with_libcuint8_t_parameter(unsigned char p);",
@@ -2852,7 +3055,7 @@ mod tests {
             "extern void with_libcuint32_t_parameter(unsigned int p);",
         )));
         assert!(declarations.contains(&String::from(
-            "extern void with_libcuint64_t_parameter(unsigned long p);",
+            "extern void with_libcuint64_t_parameter(unsigned long long p);",
         )));
         assert!(declarations.contains(&String::from(
             "extern void with_const_char_ptr(const char* c_str);",
@@ -4224,6 +4427,7 @@ pub struct Gen<T>(T);
         std::fs::write(&lib, lib_text).unwrap();
         std::fs::write(&module, module_text).unwrap();
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut targets = vec![
             lib.clone(),
             src_dir.join(".").join("lib.rs"),
@@ -4251,5 +4455,503 @@ pub struct Gen<T>(T);
             assert_eq!(std::fs::read_to_string(&module).unwrap(), module_text);
         }
         try_write_c_header(&lib, &dir.path().join("ok.h")).unwrap();
+    }
+
+    #[test]
+    fn export_name_functions_and_validation() {
+        let decls = decls_for(
+            "export_name",
+            &[
+                (
+                    "lib.rs",
+                    r#"
+mod sub;
+
+#[export_name = "legacy_export"]
+pub extern "C" fn internal_legacy(x: i32) -> i32 { x }
+
+#[unsafe(export_name = "modern_export")]
+pub extern "C" fn internal_modern(a: u8, b: i64) -> u64 { a as u64 + b as u64 }
+
+#[unsafe(export_name = "system_export")]
+pub extern "system" fn internal_system() {}
+
+#[unsafe(export_name = "system_unwind_export")]
+pub extern "system-unwind" fn internal_system_unwind() {}
+
+#[unsafe(export_name = "unwind_export")]
+pub extern "C-unwind" fn internal_unwind() {}
+
+#[unsafe(export_name = "bare_extern_export")]
+pub extern fn internal_bare_extern() {}
+
+#[unsafe(export_name = "rust_abi_export")]
+pub fn internal_rust_abi() {}
+
+#[export_name = "legacy_rust_abi_export"]
+pub fn internal_legacy_rust_abi() {}
+
+#[unsafe(export_name = "explicit_rust_abi_export")]
+pub extern "Rust" fn internal_explicit_rust_abi() {}
+
+#[unsafe(export_name = "bad-symbol-name")]
+pub extern "C" fn internal_bad_name() {}
+
+#[unsafe(export_name = "123leading_digit")]
+pub extern "C" fn internal_digit_name() {}
+
+#[unsafe(export_name = "")]
+pub extern "C" fn internal_empty_name() {}
+
+#[export_name = 123]
+pub extern "C" fn internal_non_string_export() {}
+
+#[unsafe(export_name = "generic_export")]
+pub extern "C" fn internal_generic<T>(x: T) -> T { x }
+
+#[unsafe(export_name = "array_param_export")]
+pub extern "C" fn internal_array_param(a: [u8; 4]) {}
+
+#[unsafe(export_name = "opt_raw_ptr_export")]
+pub extern "C" fn internal_opt_raw_ptr(p: Option<*mut u8>) {}
+"#,
+                ),
+                (
+                    "sub.rs",
+                    r#"
+#[unsafe(export_name = "sub_module_export")]
+pub extern "C" fn internal_sub(v: i16) -> i16 { v }
+"#,
+                ),
+            ],
+        );
+        assert_eq!(
+            decls,
+            vec![
+                "extern short sub_module_export(short v);",
+                "extern int legacy_export(int x);",
+                "extern unsigned long long modern_export(unsigned char a, long long b);",
+                "extern void system_export(void);",
+                "extern void system_unwind_export(void);",
+                "extern void unwind_export(void);",
+                "extern void bare_extern_export(void);",
+            ]
+        );
+    }
+
+    #[test]
+    fn fixed_width_and_repr_c_int_enums() {
+        let decls = decls_for(
+            "fixed_width_enums",
+            &[(
+                "lib.rs",
+                r#"
+pub const BASE_VAL: u32 = 4;
+
+#[repr(C)]
+pub struct Holder {
+    pub p_color: *const Color,
+    pub mode: Mode,
+}
+
+#[repr(C)]
+pub struct PackedAligned {
+    pub a: u8,
+    pub b: u32,
+}
+
+#[repr(C, packed, align(8))]
+pub struct BothPackedAndAligned {
+    pub a: u8,
+    pub b: u32,
+}
+
+#[repr(C, packed(2))]
+pub struct PackedTwo {
+    pub a: u8,
+    pub b: u32,
+}
+
+#[repr(u8)]
+pub enum Color {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+}
+
+#[repr(C, i32)]
+pub enum Mode {
+    Idle = 0,
+    Active = 1,
+    Err = -1,
+}
+
+#[repr(C)]
+#[repr(u16)]
+pub enum Port {
+    Http = 80,
+    Https = 443,
+}
+
+#[repr(i8)]
+pub enum Delta {
+    Neg = -1,
+    Zero = 0,
+    Pos = 1,
+}
+
+#[repr(i16)]
+pub enum ShortCode {
+    Low = -10,
+}
+
+#[repr(u32)]
+pub enum Flags32 {
+    None32 = 0,
+    One32 = 1,
+    FromConst = BASE_VAL,
+    Shifted = 1 << 3,
+}
+
+#[repr(u32)]
+pub enum AutoDisc {
+    AutoFirst,
+    AutoSecond,
+}
+
+#[repr(i64)]
+pub enum WideI64 {
+    StartI64 = 0,
+}
+
+#[repr(u64)]
+pub enum WideU64 {
+    StartU64 = 0,
+}
+
+#[repr(usize)]
+pub enum SizeTag {
+    Small = 1,
+}
+
+#[repr(isize)]
+pub enum DiffTag {
+    Back = -2,
+}
+
+#[repr(c_char)] pub enum ReprCChar { RCChar = 1 }
+#[repr(c_schar)] pub enum ReprCSchar { RCSchar = -1 }
+#[repr(c_uchar)] pub enum ReprCUchar { RCUchar = 2 }
+#[repr(c_short)] pub enum ReprCShort { RCShort = -3 }
+#[repr(c_ushort)] pub enum ReprCUshort { RCUshort = 3 }
+#[repr(c_int)] pub enum ReprCInt { RCInt = -4 }
+#[repr(c_uint)] pub enum ReprCUint { RCUint = 4 }
+#[repr(c_long)] pub enum ReprCLong { RCLong = -5 }
+#[repr(c_ulong)] pub enum ReprCUlong { RCUlong = 5 }
+#[repr(c_longlong)] pub enum ReprCLongLong { RCLongLong = -6 }
+#[repr(c_ulonglong)] pub enum ReprCUlongLong { RCUlongLong = 6 }
+
+#[repr(u128)]
+pub enum TooWideU128 {
+    OneU128 = 1,
+}
+
+#[repr(i128)]
+pub enum TooWideI128 {
+    OneI128 = 1,
+}
+
+#[repr(u32)]
+pub enum DataEnum {
+    Payload(u32),
+}
+
+#[repr(u32)]
+pub enum EmptyIntEnum {}
+
+#[repr(u32)]
+pub enum GenericIntEnum<T> {
+    Var(T),
+}
+
+#[repr(u32)]
+pub enum BadDiscIntEnum {
+    Bad = {
+        let x = 1;
+        x
+    },
+}
+
+#[repr(u32, align(8))]
+pub enum AlignedIntEnum {
+    Al = 1,
+}
+
+#[repr(C, packed, u32)]
+pub enum PackedIntEnum {
+    Pk = 1,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pick_color(c: Color, m: Mode) -> Port {
+    let _ = (c, m);
+    Port::Http
+}
+"#,
+            )],
+        );
+        assert_has(&decls, "typedef uint8_t Color;");
+        assert_has(&decls, "enum { Red = 0, Green = 1, Blue = 2 };");
+        assert_has(&decls, "typedef int32_t Mode;");
+        assert_has(&decls, "enum { Idle = 0, Active = 1, Err = -1 };");
+        assert_has(&decls, "typedef uint16_t Port;");
+        assert_has(&decls, "enum { Http = 80, Https = 443 };");
+        assert_has(&decls, "typedef int8_t Delta;");
+        assert_has(&decls, "typedef int16_t ShortCode;");
+        assert_has(&decls, "typedef uint32_t Flags32;");
+        assert_has(
+            &decls,
+            "enum { None32 = 0, One32 = 1, FromConst = 4, Shifted = 1 << 3 };",
+        );
+        assert_has(&decls, "typedef uint32_t AutoDisc;");
+        assert_has(&decls, "enum { AutoFirst, AutoSecond };");
+        assert_has(&decls, "typedef int64_t WideI64;");
+        assert_has(&decls, "typedef uint64_t WideU64;");
+        assert_has(&decls, "typedef size_t SizeTag;");
+        assert_has(&decls, "typedef ptrdiff_t DiffTag;");
+        assert_has(&decls, "typedef char ReprCChar;");
+        assert_has(&decls, "typedef signed char ReprCSchar;");
+        assert_has(&decls, "typedef unsigned char ReprCUchar;");
+        assert_has(&decls, "typedef short ReprCShort;");
+        assert_has(&decls, "typedef unsigned short ReprCUshort;");
+        assert_has(&decls, "typedef int ReprCInt;");
+        assert_has(&decls, "typedef unsigned int ReprCUint;");
+        assert_has(&decls, "typedef long ReprCLong;");
+        assert_has(&decls, "typedef unsigned long ReprCUlong;");
+        assert_has(&decls, "typedef long long ReprCLongLong;");
+        assert_has(&decls, "typedef unsigned long long ReprCUlongLong;");
+        assert_has(
+            &decls,
+            "typedef struct Holder { const Color* p_color; Mode mode; } Holder;",
+        );
+        assert_has(&decls, "extern Port pick_color(Color c, Mode m);");
+        // packed/align layout modifier checks
+        assert_has(
+            &decls,
+            "typedef struct __attribute__((packed, aligned(8))) BothPackedAndAligned { unsigned char a; unsigned int b; } BothPackedAndAligned;",
+        );
+        assert_has(&decls, "typedef struct PackedTwo PackedTwo;");
+        // Unsupported enums become opaque forward declarations.
+        for skipped in [
+            "TooWideU128",
+            "TooWideI128",
+            "DataEnum",
+            "EmptyIntEnum",
+            "GenericIntEnum",
+            "BadDiscIntEnum",
+            "AlignedIntEnum",
+            "PackedIntEnum",
+        ] {
+            assert_has(&decls, &format!("typedef struct {skipped} {skipped};"));
+        }
+        // Never reference a fixed-width enum with an `enum` tag.
+        assert!(
+            !decls.iter().any(|d| d.contains("enum Color")),
+            "{decls:#?}"
+        );
+        // Color and Mode must precede Holder.
+        let color_idx = decls
+            .iter()
+            .position(|d| d == "typedef uint8_t Color;")
+            .unwrap();
+        let mode_idx = decls
+            .iter()
+            .position(|d| d == "typedef int32_t Mode;")
+            .unwrap();
+        let holder_idx = decls
+            .iter()
+            .position(|d| d.starts_with("typedef struct Holder"))
+            .unwrap();
+        assert!(color_idx < holder_idx);
+        assert!(mode_idx < holder_idx);
+    }
+
+    #[test]
+    fn sanitize_guard_name_handles_edge_cases() {
+        use crate::sanitize_guard_name;
+        assert_eq!(sanitize_guard_name("MY_API_H"), "MY_API_H");
+        assert_eq!(sanitize_guard_name("_FOO_123"), "_FOO_123");
+        assert_eq!(sanitize_guard_name("my-api.v2 é"), "my_api_v2__");
+        assert_eq!(sanitize_guard_name("123_H"), "_123_H");
+        assert_eq!(sanitize_guard_name(""), "GENBIND_HEADER_H");
+    }
+
+    #[test]
+    fn header_options_guard_pragma_once_include_std_and_deps() {
+        use crate::{
+            HeaderOptions, try_get_c_declarations_with_deps, try_write_c_header_with_deps,
+            try_write_c_header_with_options,
+        };
+        let dir = TempDir::new("opts_and_deps");
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        let src = dir.path().join("lib.rs");
+        let sub = dir.path().join("sub.rs");
+        let pkg_mod = dir.path().join("pkg").join("mod.rs");
+        let pkg_leaf = dir.path().join("pkg").join("leaf.rs");
+        let shared = dir.path().join("shared.rs");
+
+        std::fs::write(
+            &src,
+            "mod sub;\nmod pkg;\n#[path = \"shared.rs\"] mod s1;\n#[path = \"shared.rs\"] mod s2;\n#[unsafe(no_mangle)] pub extern \"C\" fn root_fn(x: i32) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &sub,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn sub_fn(y: i32) {}\n",
+        )
+        .unwrap();
+        std::fs::write(&pkg_mod, "mod leaf;\n").unwrap();
+        std::fs::write(
+            &pkg_leaf,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn leaf_fn() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &shared,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn shared_fn() {}\n",
+        )
+        .unwrap();
+
+        let (decls, deps) = try_get_c_declarations_with_deps(&src).unwrap();
+        assert_eq!(
+            decls,
+            vec![
+                "extern void sub_fn(int y);",
+                "extern void leaf_fn(void);",
+                "extern void shared_fn(void);",
+                "extern void root_fn(int x);",
+            ]
+        );
+        let mut expected_deps = vec![
+            std::fs::canonicalize(&src).unwrap(),
+            std::fs::canonicalize(&sub).unwrap(),
+            std::fs::canonicalize(&pkg_mod).unwrap(),
+            std::fs::canonicalize(&pkg_leaf).unwrap(),
+            std::fs::canonicalize(&shared).unwrap(),
+        ];
+        expected_deps.sort();
+        assert_eq!(deps, expected_deps);
+
+        // Custom guard + include_std
+        let out_guard = dir.path().join("custom.h");
+        let write_deps = try_write_c_header_with_deps(
+            &src,
+            &out_guard,
+            &HeaderOptions::new()
+                .guard("MY_CUSTOM_API_H")
+                .include_std(true),
+        )
+        .unwrap();
+        assert_eq!(write_deps, deps);
+        assert_eq!(
+            std::fs::read_to_string(&out_guard).unwrap(),
+            "#ifndef MY_CUSTOM_API_H\n#define MY_CUSTOM_API_H\n\n\
+             #include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n\
+             #ifdef __cplusplus\nextern \"C\" {\n#endif\n\n\
+             extern void sub_fn(int y);\nextern void leaf_fn(void);\nextern void shared_fn(void);\nextern void root_fn(int x);\n\n\
+             #ifdef __cplusplus\n}\n#endif\n\n#endif /* MY_CUSTOM_API_H */\n"
+        );
+
+        // Library API sanitizes an unusual guard name.
+        try_write_c_header_with_options(&src, &out_guard, &HeaderOptions::new().guard("123-bad.h"))
+            .unwrap();
+        let sanitized = std::fs::read_to_string(&out_guard).unwrap();
+        assert!(sanitized.starts_with("#ifndef _123_bad_h\n#define _123_bad_h\n\n"));
+        assert!(sanitized.ends_with("#endif /* _123_bad_h */\n"));
+
+        // pragma_once without extra includes
+        let out_pragma = dir.path().join("pragma.h");
+        try_write_c_header_with_options(&src, &out_pragma, &HeaderOptions::new().pragma_once(true))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out_pragma).unwrap(),
+            "#pragma once\n\n\
+             #ifdef __cplusplus\nextern \"C\" {\n#endif\n\n\
+             extern void sub_fn(int y);\nextern void leaf_fn(void);\nextern void shared_fn(void);\nextern void root_fn(int x);\n\n\
+             #ifdef __cplusplus\n}\n#endif\n"
+        );
+
+        // pragma_once + include_std (and pragma_once takes precedence over guard)
+        try_write_c_header_with_options(
+            &src,
+            &out_pragma,
+            &HeaderOptions::new()
+                .guard("IGNORED_H")
+                .pragma_once(true)
+                .include_std(true),
+        )
+        .unwrap();
+        let pragma_std = std::fs::read_to_string(&out_pragma).unwrap();
+        assert!(pragma_std.starts_with(
+            "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"
+        ));
+        assert!(!pragma_std.contains("IGNORED_H"));
+
+        // raw(true) overrides wrapper options in the library API.
+        let out_raw = dir.path().join("raw.h");
+        try_write_c_header_with_options(
+            &src,
+            &out_raw,
+            &HeaderOptions::new()
+                .raw(true)
+                .guard("SHOULD_NOT_APPEAR")
+                .pragma_once(true)
+                .include_std(true),
+        )
+        .unwrap();
+        let raw_text = std::fs::read_to_string(&out_raw).unwrap();
+        assert!(!raw_text.contains("#ifndef"));
+        assert!(!raw_text.contains("#pragma"));
+        assert!(!raw_text.contains("#include"));
+
+        // Empty crate with pragma_once is still a valid header.
+        let empty = dir.path().join("empty.rs");
+        std::fs::write(&empty, "").unwrap();
+        try_write_c_header_with_options(
+            &empty,
+            &out_pragma,
+            &HeaderOptions::new().pragma_once(true),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out_pragma).unwrap(),
+            "#pragma once\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n#ifdef __cplusplus\n}\n#endif\n"
+        );
+
+        // Fixed-width enum auto-includes <stdint.h> only.
+        let enum_src = dir.path().join("enum_only.rs");
+        std::fs::write(&enum_src, "#[repr(u8)] pub enum E { A = 0 }\n").unwrap();
+        let enum_hdr = dir.path().join("enum_only.h");
+        try_write_c_header_with_options(&enum_src, &enum_hdr, &HeaderOptions::new()).unwrap();
+        let enum_text = std::fs::read_to_string(&enum_hdr).unwrap();
+        assert!(enum_text.contains("#include <stdint.h>\n"), "{enum_text}");
+        assert!(!enum_text.contains("<stdbool.h>"), "{enum_text}");
+        assert!(!enum_text.contains("<stddef.h>"), "{enum_text}");
+
+        // Error propagation for *_with_deps APIs.
+        let missing = dir.path().join("missing.rs");
+        assert!(matches!(
+            try_get_c_declarations_with_deps(&missing),
+            Err(Error::Io { .. })
+        ));
+        assert!(matches!(
+            try_write_c_header_with_deps(&src, &sub, &HeaderOptions::new()),
+            Err(Error::OutputIsSource { .. })
+        ));
+        let bad_dest = dir.path().join("no_such_dir").join("out.h");
+        assert!(matches!(
+            try_write_c_header_with_deps(&src, &bad_dest, &HeaderOptions::new()),
+            Err(Error::Io { .. })
+        ));
     }
 }
