@@ -70,14 +70,17 @@ extern Point add_points(Point a, Point b);
 ## Command line
 
 ```text
-Usage: genbind [--raw] <input_source>.rs <output_header>.h
+Usage: genbind [--raw | [--guard <NAME> | --pragma-once] [--include-std]] <input_source>.rs <output_header>.h
        genbind [--help | --version]
 
 Options:
-  --raw          Emit only the declarations: no include guard, no #include
-                 lines, no extern "C" wrapper (for LuaJIT ffi.cdef / cffi)
-  -h, --help     Print this help
-  -V, --version  Print the version
+  --raw            Emit only the declarations: no include guard, no #include
+                   lines, no extern "C" wrapper (for LuaJIT ffi.cdef / cffi)
+  --guard <NAME>   Use a custom #ifndef/#define include guard macro name
+  --pragma-once    Use #pragma once instead of an #ifndef include guard
+  --include-std    Always include <stdbool.h>, <stddef.h>, and <stdint.h>
+  -h, --help       Print this help
+  -V, --version    Print the version
 ```
 
 Flags may appear in any position (`genbind --raw lib.rs out.h` and `genbind lib.rs out.h --raw` are the same). `--help` prints the crate name, version, and description on stdout and the usage text above on stderr. `--version` prints `genbind 0.2.0` on stdout.
@@ -93,7 +96,7 @@ On success it prints `Reading source from …` and `Wrote …` to stdout. Warnin
 
 ## Library API
 
-`write_c_header` and `try_write_c_header` write a default (guarded) header. `write_c_header_with_options` and `try_write_c_header_with_options` take a `HeaderOptions` (use `.raw(true)` for bare declarations). `try_get_c_declarations` / `get_c_declarations` return the declaration lines without writing a file. The `write_*` functions panic on error; the `try_*` functions return `Result`.
+`write_c_header` and `try_write_c_header` write a default (guarded) header. `write_c_header_with_options` and `try_write_c_header_with_options` take a `HeaderOptions` (`.raw(true)`, `.guard("MY_HEADER_H")`, `.pragma_once(true)`, `.include_std(true)`). `try_get_c_declarations` / `get_c_declarations` return the declaration lines without writing a file. `try_get_c_declarations_with_deps` and `try_write_c_header_with_deps` also return the sorted canonical paths of every parsed source file (including traversed `mod` files) for `cargo:rerun-if-changed=...`. The `write_*` functions panic on error; the `try_*` functions return `Result`.
 
 ```rust
 use std::fs;
@@ -133,8 +136,15 @@ From `build.rs`:
 use std::path::Path;
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/lib.rs");
-    genbind::write_c_header(Path::new("src/lib.rs"), Path::new("bindings.h"));
+    let deps = genbind::try_write_c_header_with_deps(
+        Path::new("src/lib.rs"),
+        Path::new("bindings.h"),
+        &genbind::HeaderOptions::new(),
+    )
+    .expect("genbind failed");
+    for dep in deps {
+        println!("cargo:rerun-if-changed={}", dep.display());
+    }
 }
 ```
 
@@ -171,7 +181,7 @@ The include guard is `GENBIND_` plus the output file name in uppercase, with eve
 | `extern "C" fn()` / no parameters | `R (*name)(void)` / `R f(void)` |
 | pointer to an unknown type | `void*` |
 
-`#[repr(C)]` structs, unions, and C-style enums (including integer discriminants) become `typedef` declarations. `#[repr(C, packed)]` and `#[repr(C, align(N))]` use GCC/Clang `__attribute__((packed))` / `aligned(N)`.
+`#[repr(C)]` structs, unions, and C-style enums (including integer discriminants) become `typedef` declarations. Fixed-width enums (`#[repr(u8)]`…`#[repr(i64)]`, `#[repr(usize)]`/`#[repr(isize)]`, and `#[repr(C, <int>)]`) emit a matching `typedef` plus an unnamed `enum` of constants. `#[repr(C, packed)]` and `#[repr(C, align(N))]` use GCC/Clang `__attribute__((packed))` / `aligned(N)`.
 
 Zero-length arrays (`[T; 0]`) are dropped. If `T` has alignment greater than 1, that alignment is applied to the next field (or the whole type) with `__attribute__((aligned(...)))`. For primitives and pointers the alignment comes from a helper such as `typedef struct genbind_align_unsigned_long_long { unsigned long long x; } …` plus `__alignof__(…)`, so it matches Rust on every target, including i686 where `u64`/`f64` are 4-byte aligned.
 
@@ -179,9 +189,9 @@ A pointer to a crate type that is not `#[repr(C)]` becomes an opaque `typedef st
 
 ## What is exported
 
-A function is emitted when it has `#[no_mangle]` or `#[unsafe(no_mangle)]` and a C-callable ABI: `extern "C"`, `extern "system"`, their `-unwind` variants, or a bare `extern fn` (which defaults to `"C"`). `unsafe` and variadic `...` arguments are allowed. The `pub` keyword is not required.
+A function is emitted when it has `#[no_mangle]`, `#[unsafe(no_mangle)]`, `#[export_name = "…"]`, or `#[unsafe(export_name = "…")]` and a C-callable ABI: `extern "C"`, `extern "system"`, their `-unwind` variants, or a bare `extern fn` (which defaults to `"C"`). `unsafe` and variadic `...` arguments are allowed. The `pub` keyword is not required.
 
-A `#[no_mangle]` function without a C ABI uses the Rust ABI and is skipped with a warning on stderr. Associated functions in `impl` blocks, functions with only `#[export_name]`, and `#[no_mangle]` statics are not emitted.
+A `#[no_mangle]` or `#[export_name]` function without a C ABI uses the Rust ABI and is skipped with a warning on stderr. Exported names that are not valid C identifiers are also skipped with a warning. Associated functions in `impl` blocks and `#[no_mangle]` statics are not emitted.
 
 ## Modules and `use`
 
@@ -229,11 +239,11 @@ See also [BACKLOG.md](https://github.com/chrisliebert/rust-genbind/blob/master/B
 - `#[cfg(…)]` other than `#[cfg(test)]` is not evaluated, and there is no way to pass target/feature flags; both `#[cfg(target_os = "windows")]` and `#[cfg(target_os = "linux")]` items are emitted. `#[cfg(test)]` items are skipped. `cfg` is not translated to C preprocessor directives.
 - Macros are not expanded, so macro-generated items do not appear.
 - Types from external crates, and unrecognized types (including `u128`), become `void*`. A pointer to an unrecognized type is also `void*`, never `void**`.
-- `impl` methods, `#[export_name]`, and `#[no_mangle]` statics are not emitted.
+- `impl` methods and `#[no_mangle]` statics are not emitted.
 - `#[repr(transparent)]`, generics, enums with fields, and non-opaque tuple structs are skipped (with a warning when a `#[repr(C)]` type cannot be emitted).
 - Two enums that share a variant name produce a C redefinition error.
 - Identifiers that are C or C++ keywords are not renamed.
-- `libc::int8_t` through `uint64_t` map to `char`/`short`/`int`/`long` for compatibility with older tests (`long` is 32-bit on Windows). Prefer `i8`…`u64` or `c_*` types in new code.
+- `libc::int16_t`, `int32_t`, `uint8_t`, `uint16_t`, and `uint32_t` still map to `short`/`int`/`unsigned char`/`unsigned short`/`unsigned int` rather than `<stdint.h>` typedefs (`int8_t` maps to `signed char`, `int64_t` to `long long`, and `uint64_t` to `unsigned long long`).
 - `__attribute__` requires a GCC/Clang-compatible C compiler. MSVC will not compile those headers. LuaJIT, cffi, and SWIG need `--raw`, and cffi/SWIG also need `__attribute__` lines stripped.
 
 ## License

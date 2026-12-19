@@ -5,14 +5,29 @@ use std::path::Path;
 use std::process;
 
 fn print_usage(program: &str) {
-    eprintln!("Usage: {program} [--raw] <input_source>.rs <output_header>.h");
+    eprintln!(
+        "Usage: {program} [--raw | [--guard <NAME> | --pragma-once] [--include-std]] <input_source>.rs <output_header>.h"
+    );
     eprintln!("       {program} [--help | --version]");
     eprintln!();
     eprintln!("Options:");
-    eprintln!("  --raw          Emit only the declarations: no include guard, no #include");
-    eprintln!("                 lines, no extern \"C\" wrapper (for LuaJIT ffi.cdef / cffi)");
-    eprintln!("  -h, --help     Print this help");
-    eprintln!("  -V, --version  Print the version");
+    eprintln!("  --raw            Emit only the declarations: no include guard, no #include");
+    eprintln!("                   lines, no extern \"C\" wrapper (for LuaJIT ffi.cdef / cffi)");
+    eprintln!("  --guard <NAME>   Use a custom #ifndef/#define include guard macro name");
+    eprintln!("  --pragma-once    Use #pragma once instead of an #ifndef include guard");
+    eprintln!("  --include-std    Always include <stdbool.h>, <stddef.h>, and <stdint.h>");
+    eprintln!("  -h, --help       Print this help");
+    eprintln!("  -V, --version    Print the version");
+}
+
+fn is_valid_guard_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {
+            chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
 }
 
 fn main() {
@@ -44,10 +59,38 @@ fn main() {
     }
 
     let mut raw = false;
+    let mut guard: Option<String> = None;
+    let mut pragma_once = false;
+    let mut include_std = false;
     let mut positional = Vec::new();
-    for arg in args.iter().skip(1) {
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
         if arg == "--raw" {
             raw = true;
+        } else if arg == "--pragma-once" {
+            pragma_once = true;
+        } else if arg == "--include-std" {
+            include_std = true;
+        } else if arg == "--guard" {
+            i += 1;
+            let Some(name) = args.get(i) else {
+                eprintln!("Error: --guard requires a macro name");
+                print_usage(program);
+                process::exit(1);
+            };
+            if !is_valid_guard_name(name) {
+                eprintln!("Error: invalid include guard name {name:?}");
+                process::exit(1);
+            }
+            guard = Some(name.clone());
+        } else if let Some(name) = arg.strip_prefix("--guard=") {
+            if !is_valid_guard_name(name) {
+                eprintln!("Error: invalid include guard name {name:?}");
+                process::exit(1);
+            }
+            guard = Some(name.to_string());
         } else if arg.starts_with('-') && arg.len() > 1 {
             eprintln!("Error: unknown option {arg}");
             print_usage(program);
@@ -55,6 +98,19 @@ fn main() {
         } else {
             positional.push(arg);
         }
+        i += 1;
+    }
+
+    if raw && (guard.is_some() || pragma_once || include_std) {
+        eprintln!("Error: --raw cannot be combined with --guard, --pragma-once, or --include-std");
+        print_usage(program);
+        process::exit(1);
+    }
+
+    if guard.is_some() && pragma_once {
+        eprintln!("Error: --guard and --pragma-once cannot be combined");
+        print_usage(program);
+        process::exit(1);
     }
 
     if positional.len() != 2 {
@@ -66,7 +122,13 @@ fn main() {
     let output_file = positional[1];
 
     println!("Reading source from {input_file}");
-    let options = genbind::HeaderOptions::new().raw(raw);
+    let mut options = genbind::HeaderOptions::new()
+        .raw(raw)
+        .pragma_once(pragma_once)
+        .include_std(include_std);
+    if let Some(name) = guard {
+        options = options.guard(name);
+    }
     if let Err(err) = genbind::try_write_c_header_with_options(
         Path::new(input_file),
         Path::new(output_file),

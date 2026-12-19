@@ -656,3 +656,327 @@ fn example_library_fixture_matches_repo_example() {
         "tests/fixtures/example_library.rs must match examples/library/lib.rs"
     );
 }
+
+#[test]
+fn cli_wrapper_flags_and_validation() {
+    let bin = env!("CARGO_BIN_EXE_genbind");
+    let dir = TempDir::new("cli_wrappers");
+    let src = dir.path().join("lib.rs");
+    fs::write(
+        &src,
+        "#[unsafe(no_mangle)] pub extern \"C\" fn ping(x: i32) {}\n",
+    )
+    .unwrap();
+
+    // --help advertises all new flags.
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    let help_err = String::from_utf8_lossy(&help.stderr);
+    for flag in ["--guard", "--pragma-once", "--include-std"] {
+        assert!(help_err.contains(flag), "missing {flag} in:\n{help_err}");
+    }
+
+    // --guard NAME and --include-std
+    let guarded = dir.path().join("guarded.h");
+    let res = Command::new(bin)
+        .args(["--guard", "CUSTOM_API_H", "--include-std"])
+        .arg(&src)
+        .arg(&guarded)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let content = fs::read_to_string(&guarded).unwrap();
+    assert!(content.starts_with("#ifndef CUSTOM_API_H\n#define CUSTOM_API_H\n\n"));
+    assert!(content.contains("#include <stdbool.h>\n"));
+    assert!(content.contains("#include <stddef.h>\n"));
+    assert!(content.contains("#include <stdint.h>\n"));
+    assert!(content.ends_with("#endif /* CUSTOM_API_H */\n"));
+
+    // --guard=NAME form
+    let res = Command::new(bin)
+        .arg("--guard=ALT_GUARD_H")
+        .arg(&src)
+        .arg(&guarded)
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let content = fs::read_to_string(&guarded).unwrap();
+    assert!(content.starts_with("#ifndef ALT_GUARD_H\n"));
+
+    // Flags after positional arguments
+    let res = Command::new(bin)
+        .arg(&src)
+        .arg(&guarded)
+        .args(["--guard", "TAIL_GUARD_H"])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let content = fs::read_to_string(&guarded).unwrap();
+    assert!(content.starts_with("#ifndef TAIL_GUARD_H\n"));
+
+    // --pragma-once (alone and combined with --include-std after positionals)
+    let pragma = dir.path().join("pragma.h");
+    let res = Command::new(bin)
+        .arg("--pragma-once")
+        .arg(&src)
+        .arg(&pragma)
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let content = fs::read_to_string(&pragma).unwrap();
+    assert!(content.starts_with("#pragma once\n\n"));
+    assert!(!content.contains("#ifndef"));
+    assert!(!content.contains("#include"));
+
+    let res = Command::new(bin)
+        .arg(&src)
+        .arg(&pragma)
+        .args(["--pragma-once", "--include-std"])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let content = fs::read_to_string(&pragma).unwrap();
+    assert!(content.starts_with(
+        "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"
+    ));
+
+    // Both wrapper styles must compile when included twice.
+    let c_src = dir.path().join("double_include.c");
+    fs::write(
+        &c_src,
+        "#include \"guarded.h\"\n#include \"guarded.h\"\n#include \"pragma.h\"\n#include \"pragma.h\"\nint use_ping(void) { ping(1); return 0; }\n",
+    )
+    .unwrap();
+    let host = host_triple();
+    let cc_out_dir = dir.path().join("cc_out");
+    fs::create_dir_all(&cc_out_dir).unwrap();
+    cc::Build::new()
+        .file(&c_src)
+        .include(dir.path())
+        .target(&host)
+        .host(&host)
+        .opt_level(0)
+        .out_dir(&cc_out_dir)
+        .warnings_into_errors(true)
+        .try_compile("cli_wrapper_double_include")
+        .expect("double-including --guard / --pragma-once headers failed");
+
+    // --guard with no following argument hits missing-value error.
+    let missing_guard_val = Command::new(bin)
+        .arg(&src)
+        .arg(&guarded)
+        .arg("--guard")
+        .output()
+        .unwrap();
+    assert!(!missing_guard_val.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_guard_val.stderr)
+            .contains("--guard requires a macro name"),
+        "{}",
+        String::from_utf8_lossy(&missing_guard_val.stderr)
+    );
+
+    let res = Command::new(bin)
+        .arg(&src)
+        .arg(&pragma)
+        .args(["--pragma-once", "--include-std"])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let content = fs::read_to_string(&pragma).unwrap();
+    assert!(content.starts_with("#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"));
+
+    // Both wrapper styles must compile when included twice.
+    let c_src = dir.path().join("double_include.c");
+    fs::write(
+        &c_src,
+        "#include \"guarded.h\"\n#include \"guarded.h\"\n#include \"pragma.h\"\n#include \"pragma.h\"\nint use_ping(void) { ping(1); return 0; }\n",
+    )
+    .unwrap();
+    let host = host_triple();
+    let cc_out_dir = dir.path().join("cc_out");
+    fs::create_dir_all(&cc_out_dir).unwrap();
+    cc::Build::new()
+        .file(&c_src)
+        .include(dir.path())
+        .target(&host)
+        .host(&host)
+        .opt_level(0)
+        .out_dir(&cc_out_dir)
+        .warnings_into_errors(true)
+        .try_compile("cli_wrapper_double_include")
+        .expect("double-including --guard / --pragma-once headers failed");
+
+    // --guard with no following argument hits missing-value error.
+    let missing_guard_val = Command::new(bin)
+        .arg(&src)
+        .arg(&guarded)
+        .arg("--guard")
+        .output()
+        .unwrap();
+    assert!(!missing_guard_val.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_guard_val.stderr)
+            .contains("--guard requires a macro name"),
+        "{}",
+        String::from_utf8_lossy(&missing_guard_val.stderr)
+    );
+
+    // Conflicting and invalid flags fail with exit code 1
+    for bad_args in [
+        vec!["--raw", "--pragma-once"],
+        vec!["--raw", "--guard", "FOO_H"],
+        vec!["--raw", "--include-std"],
+        vec!["--guard", "FOO_H", "--pragma-once"],
+        vec!["--guard", "123_BAD"],
+        vec!["--guard=BAD-NAME"],
+        vec!["--guard="],
+    ] {
+        let res = Command::new(bin)
+            .args(&bad_args)
+            .arg(&src)
+            .arg(&guarded)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "expected failure for {bad_args:?}, got success"
+        );
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("Error:"),
+            "expected Error: for {bad_args:?}, got {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
+
+#[test]
+fn fixed_width_enums_and_llp64_types_compile_and_match_sizes() {
+    let bin = env!("CARGO_BIN_EXE_genbind");
+    let dir = TempDir::new("fixed_enums_llp64");
+    let src = dir.path().join("lib.rs");
+    let header_path = dir.path().join("api.h");
+    let c_src = dir.path().join("check.c");
+
+    fs::write(
+        &src,
+        r#"
+#[repr(u8)] pub enum U8Tag { U8A = 0, U8B = 1 }
+#[repr(i8)] pub enum I8Tag { I8Neg = -1, I8Pos = 1 }
+#[repr(u16)] pub enum U16Tag { U16A = 0 }
+#[repr(i16)] pub enum I16Tag { I16Neg = -10 }
+#[repr(u32)] pub enum U32Tag { U32A = 0 }
+#[repr(C, i32)] pub enum Status { Ok = 0, Fail = -1 }
+#[repr(i64)] pub enum I64Tag { I64Neg = -1 }
+#[repr(u64)] pub enum WideId { ZeroId = 0 }
+
+#[repr(C)]
+pub struct Packet {
+    pub u8_tag: U8Tag,
+    pub i8_tag: I8Tag,
+    pub u16_tag: U16Tag,
+    pub i16_tag: I16Tag,
+    pub u32_tag: U32Tag,
+    pub status: Status,
+    pub i64_tag: I64Tag,
+    pub id: WideId,
+    pub a: libc::int8_t,
+    pub b: libc::int64_t,
+    pub c: libc::uint64_t,
+}
+
+#[unsafe(export_name = "packet_check")]
+pub extern "C" fn internal_packet_check(p: *const Packet) -> Status {
+    let _ = p;
+    Status::Ok
+}
+
+#[unsafe(export_name = "skipped_rust_abi")]
+pub fn rust_only_export() {}
+
+#[unsafe(export_name = "bad-c-name")]
+pub extern "C" fn bad_c_name_export() {}
+"#,
+    )
+    .unwrap();
+
+    let cli_out = Command::new(bin)
+        .arg(&src)
+        .arg(&header_path)
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        stderr.contains("Skipping #[export_name] function `rust_only_export`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Skipping #[export_name = \"bad-c-name\"] function `bad_c_name_export`"),
+        "{stderr}"
+    );
+
+    let header = fs::read_to_string(&header_path).unwrap();
+    assert!(header.contains("typedef uint8_t U8Tag;"), "{header}");
+    assert!(header.contains("typedef int8_t I8Tag;"), "{header}");
+    assert!(header.contains("typedef uint16_t U16Tag;"), "{header}");
+    assert!(header.contains("typedef int16_t I16Tag;"), "{header}");
+    assert!(header.contains("typedef uint32_t U32Tag;"), "{header}");
+    assert!(header.contains("typedef int32_t Status;"), "{header}");
+    assert!(header.contains("typedef int64_t I64Tag;"), "{header}");
+    assert!(header.contains("typedef uint64_t WideId;"), "{header}");
+    assert!(header.contains("signed char a;"), "{header}");
+    assert!(header.contains("long long b;"), "{header}");
+    assert!(header.contains("unsigned long long c;"), "{header}");
+    assert!(
+        header.contains("extern Status packet_check(const Packet* p);"),
+        "{header}"
+    );
+    assert!(!header.contains("internal_packet_check"), "{header}");
+    assert!(!header.contains("skipped_rust_abi"), "{header}");
+    assert!(!header.contains("bad-c-name"), "{header}");
+
+    fs::write(
+        &c_src,
+        r#"
+#include "api.h"
+
+typedef char check_u8[sizeof(U8Tag) == 1 ? 1 : -1];
+typedef char check_i8[sizeof(I8Tag) == 1 ? 1 : -1];
+typedef char check_u16[sizeof(U16Tag) == 2 ? 1 : -1];
+typedef char check_i16[sizeof(I16Tag) == 2 ? 1 : -1];
+typedef char check_u32[sizeof(U32Tag) == 4 ? 1 : -1];
+typedef char check_status[sizeof(Status) == 4 ? 1 : -1];
+typedef char check_i64[sizeof(I64Tag) == 8 ? 1 : -1];
+typedef char check_wide[sizeof(WideId) == 8 ? 1 : -1];
+
+typedef char check_a_size[sizeof(((Packet*)0)->a) == 1 ? 1 : -1];
+typedef char check_a_signed[((signed char)-1) < 0 ? 1 : -1];
+typedef char check_b_size[sizeof(((Packet*)0)->b) == 8 ? 1 : -1];
+typedef char check_c_size[sizeof(((Packet*)0)->c) == 8 ? 1 : -1];
+
+int check_packet(const Packet* p) {
+    Status s = packet_check(p);
+    return (s == Ok && p->u8_tag == U8B && p->i8_tag == I8Neg && p->id == ZeroId) ? 1 : 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let host = host_triple();
+    let cc_out_dir = dir.path().join("cc_out");
+    fs::create_dir_all(&cc_out_dir).unwrap();
+    cc::Build::new()
+        .file(&c_src)
+        .include(dir.path())
+        .target(&host)
+        .host(&host)
+        .opt_level(0)
+        .out_dir(&cc_out_dir)
+        .warnings_into_errors(true)
+        .try_compile("fixed_enums_llp64_check")
+        .expect("Generated api.h failed C compiler check");
+}
